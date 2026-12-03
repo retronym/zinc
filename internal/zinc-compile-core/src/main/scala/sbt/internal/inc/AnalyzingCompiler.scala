@@ -87,6 +87,10 @@ final class AnalyzingCompiler(
     val loader = getCompilerLoader(log)
 
     loadService(classOf[CompilerInterface2], loader) match {
+      case Some(intf: CompilerInterface3) =>
+        val resources =
+          SharedCompilerResources.global.forRun(classpath.toIndexedSeq, converter.toPath)
+        intf.run(sources, changes, arguments, output, callback, reporter, progress, log, resources)
       case Some(intf) =>
         intf.run(sources, changes, arguments, output, callback, reporter, progress, log)
       case _ =>
