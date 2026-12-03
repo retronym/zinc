@@ -89,7 +89,7 @@ final class MixedAnalyzingCompiler(
             )
             putJavacOutputInJar(outputJar.toFile, outputDir.toFile)
           case _ =>
-            JarUtils.withPreviousJar(output) { extraClasspath: Seq[Path] =>
+            JarUtils.withPreviousJar(output, releaseJar) { extraClasspath: Seq[Path] =>
               javac.compile(
                 javaSrcs,
                 extraClasspath map toVirtualFile,
@@ -163,7 +163,7 @@ final class MixedAnalyzingCompiler(
           case _ => config.currentSetup.options.scalacOptions
         }
 
-        JarUtils.withPreviousJar(output) { extraClasspath: Seq[Path] =>
+        JarUtils.withPreviousJar(output, releaseJar) { extraClasspath: Seq[Path] =>
           // Under pipelining javac is deferred, so its output is not on the classpath
           // yet. Java sources must reach scalac regardless of the configured order,
           // otherwise Scala sources cannot resolve symbols defined in Java.
@@ -229,6 +229,13 @@ final class MixedAnalyzingCompiler(
 
   }
 
+  // A compiler that shares what it reads from a jar keeps the jar open after its run, which stops
+  // Windows from moving or rewriting it.
+  private def releaseJar(jar: Path): Unit = scalac match {
+    case compiler: AnalyzingCompiler => compiler.resources.invalidate(jar)
+    case _                           =>
+  }
+
   private def putJavacOutputInJar(outputJar: File, outputDir: File): Unit = {
     import sbt.io.syntax._
     val compiledClasses = (outputDir ** -DirectoryFilter).get().flatMap { classFile =>
@@ -240,6 +247,7 @@ final class MixedAnalyzingCompiler(
     }
 
     if (compiledClasses.nonEmpty) {
+      releaseJar(outputJar.toPath)
       JarUtils.includeInJar(outputJar, compiledClasses)
       outputJarContent.addClasses(compiledClasses.map(_._2).toSet)
     }
