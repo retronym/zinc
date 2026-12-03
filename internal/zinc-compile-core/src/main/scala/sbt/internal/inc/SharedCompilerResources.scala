@@ -148,6 +148,11 @@ final class SharedCompilerResources(deferCloseMillis: Long) extends java.io.Clos
   /** The number of values available for sharing. */
   def size: Int = entries.synchronized(entries.size)
 
+  /** The kind, input file ids and number of leases of each value available for sharing. */
+  def contents: Seq[(String, List[String], Int)] = entries.synchronized {
+    entries.values.map(e => (e.key.kind, e.key.inputs, e.leases)).toList
+  }
+
   private final class EntryLease[V](entry: Entry) extends Lease[V] {
     private[this] val ended = new AtomicBoolean(false)
     def value(): V = entry.value.asInstanceOf[V]

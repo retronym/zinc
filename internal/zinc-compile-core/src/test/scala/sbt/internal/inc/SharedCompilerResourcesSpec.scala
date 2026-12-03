@@ -41,23 +41,24 @@ class SharedCompilerResourcesSpec extends AnyFlatSpec {
     finally Files.delete(jar)
   }
 
-  "A value" should "be shared by runs and kept until released when closing is not timed" in withJar { jar =>
-    val shared = new SharedCompilerResources(-1)
-    val first = lease(run(shared, jar), jar)
-    val second = lease(run(shared, jar), jar)
-    assert(first.value eq second.value)
-    first.close()
-    second.close()
-    assert(!first.value.closed)
+  "A value" should "be shared by runs and kept until released when closing is not timed" in withJar {
+    jar =>
+      val shared = new SharedCompilerResources(-1)
+      val first = lease(run(shared, jar), jar)
+      val second = lease(run(shared, jar), jar)
+      assert(first.value eq second.value)
+      first.close()
+      second.close()
+      assert(!first.value.closed)
 
-    val third = lease(run(shared, jar), jar)
-    assert(third.value eq first.value)
-    shared.releaseUnused()
-    assert(!third.value.closed, "a leased value is not released")
-    third.close()
-    shared.releaseUnused()
-    assert(third.value.closed)
-    assert(shared.size == 0)
+      val third = lease(run(shared, jar), jar)
+      assert(third.value eq first.value)
+      shared.releaseUnused()
+      assert(!third.value.closed, "a leased value is not released")
+      third.close()
+      shared.releaseUnused()
+      assert(third.value.closed)
+      assert(shared.size == 0)
   }
 
   it should "be closed with its last lease when closing is immediate" in withJar { jar =>
@@ -111,7 +112,12 @@ class SharedCompilerResourcesSpec extends AnyFlatSpec {
     val shared = new SharedCompilerResources(-1)
     val resources = run(shared, jar)
     intercept[IllegalStateException] {
-      resources.acquire[Value]("kind", "k", Collections.singletonList(jar), () => throw new IllegalStateException)
+      resources.acquire[Value](
+        "kind",
+        "k",
+        Collections.singletonList(jar),
+        () => throw new IllegalStateException
+      )
     }
     assert(shared.size == 0)
     assert(lease(resources, jar).value != null)
