@@ -12,10 +12,12 @@
 package sbt.inc
 
 import java.io.File
-import java.nio.file.Files
+import java.nio.file.{ Files, Path }
 import java.util.Optional
+import scala.collection.mutable
+import sbt.io.IO
 import sbt.io.IO.{ withTemporaryDirectory => withTmpDir }
-import sbt.internal.inc.{ StringVirtualFile, JarUtils }
+import sbt.internal.inc.{ CompileOutput, StringVirtualFile, JarUtils }
 import xsbti.CompileFailed
 import xsbti.compile.{ AnalysisContents, AnalysisStore }
 
@@ -66,6 +68,21 @@ class OutputSpec extends BaseCompilerSpec {
     }
     assert(JarUtils.listFiles(c1.earlyOutput).contains("example/A.sig"))
     assert(!JarUtils.listFiles(c1.earlyOutput).contains("example/C.sig"))
+  }
+
+  it should "announce each jar before moving or rewriting it" in withTmpDir { baseDir =>
+    val outputJar = baseDir.toPath.resolve("out.jar")
+    IO.jar(Nil, outputJar.toFile, new java.util.jar.Manifest, None)
+    JarUtils.setupTempClassesDir(Some(baseDir.toPath.resolve("tmp")))
+    val announced = mutable.ListBuffer.empty[Path]
+    var prevJar: Path = null
+    JarUtils.withPreviousJar(CompileOutput(outputJar), announced += _) { extraClasspath =>
+      assert(announced.toList == List(outputJar), "before the output jar is moved aside")
+      assert(!Files.exists(outputJar))
+      prevJar = extraClasspath.head
+    }
+    assert(announced.toList == List(outputJar, prevJar, outputJar))
+    assert(Files.exists(outputJar))
   }
 
   def mkCompiler(baseDir: File, classes: Seq[String]) =

@@ -226,16 +226,31 @@ object JarUtils {
    * @param callback analysis callback used to set previus jar
    * @param compile function that given extra classpath for compiler runs the compilation
    */
-  def withPreviousJar(output: Output)(compile: /*extra classpath: */ Seq[Path] => Unit): Unit = {
-    preparePreviousJar(output) match {
+  def withPreviousJar(output: Output)(compile: /*extra classpath: */ Seq[Path] => Unit): Unit =
+    withPreviousJar(output, _ => ())(compile)
+
+  /**
+   * As `withPreviousJar(output)(compile)`.
+   *
+   * @param beforeRewrite called with a jar that is about to be moved or modified, so that
+   *                      whatever holds it open can let go of it
+   */
+  def withPreviousJar(output: Output, beforeRewrite: Path => Unit)(
+      compile: /*extra classpath: */ Seq[Path] => Unit
+  ): Unit = {
+    preparePreviousJar(output, beforeRewrite) match {
       case Some((prevJar, outputJar)) =>
         try {
           compile(Seq(prevJar.toPath))
         } catch {
           case e: Exception =>
+            beforeRewrite(prevJar.toPath)
+            beforeRewrite(outputJar.toPath)
             IO.move(prevJar, outputJar)
             throw e
         }
+        beforeRewrite(prevJar.toPath)
+        beforeRewrite(outputJar.toPath)
         cleanupPreviousJar(prevJar, outputJar)
       case None =>
         compile(Nil)
@@ -251,12 +266,19 @@ object JarUtils {
    * The returned prev jar file should be added to the classpath
    * of the compiler.
    */
-  def preparePreviousJar(output: Output): Option[(File, File)] = {
+  def preparePreviousJar(output: Output): Option[(File, File)] =
+    preparePreviousJar(output, _ => ())
+
+  private def preparePreviousJar(
+      output: Output,
+      beforeRewrite: Path => Unit
+  ): Option[(File, File)] = {
     getOutputJar(output)
       .filter(Files.exists(_))
       .map { outputJar =>
         val prevJar = createPrevJarPath()
         val out = outputJar.toFile
+        beforeRewrite(outputJar)
         IO.move(out, prevJar)
         (prevJar, out)
       }

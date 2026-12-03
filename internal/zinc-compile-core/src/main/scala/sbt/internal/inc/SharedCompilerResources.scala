@@ -43,6 +43,7 @@ final class SharedCompilerResources(deferCloseMillis: Long) extends java.io.Clos
   private final class Entry(
       val key: Key,
       val versions: List[Object],
+      val paths: List[Path],
       create: Supplier[? <: AutoCloseable]
   ) {
     var leases = 0
@@ -105,7 +106,8 @@ final class SharedCompilerResources(deferCloseMillis: Long) extends java.io.Clos
         case Some(e) if e.versions == versions => e
         case stale =>
           stale.foreach(retire)
-          val e = new Entry(k, versions, create)
+          val paths = inputs.collect { case onDisk: PathBasedFile => onDisk.toPath }
+          val e = new Entry(k, versions, paths, create)
           entries(k) = e
           e
       }
@@ -133,6 +135,11 @@ final class SharedCompilerResources(deferCloseMillis: Long) extends java.io.Clos
    */
   def invalidate(id: String): Unit = entries.synchronized {
     entries.values.filter(_.key.inputs.contains(id)).toList.foreach(retire)
+  }
+
+  /** As `invalidate(id)`, for the file at this path. */
+  def invalidate(path: Path): Unit = entries.synchronized {
+    entries.values.filter(_.paths.contains(path)).toList.foreach(retire)
   }
 
   /** Closes every value that is not leased. */

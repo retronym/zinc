@@ -98,6 +98,15 @@ class SharedCompilerResourcesSpec extends AnyFlatSpec {
     assert(lease(run(shared, after), after).value ne first.value)
   }
 
+  it should "stop being shared once its file is invalidated by path" in withJar { jar =>
+    val shared = new SharedCompilerResources(-1)
+    val first = lease(run(shared, jar), jar)
+    first.close()
+    shared.invalidate(toPath(jar))
+    assert(first.value.closed)
+    assert(shared.size == 0)
+  }
+
   it should "stop being shared once invalidated" in withJar { jar =>
     val shared = new SharedCompilerResources(-1)
     val first = lease(run(shared, jar), jar)
