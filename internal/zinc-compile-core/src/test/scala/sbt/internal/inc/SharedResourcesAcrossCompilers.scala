@@ -33,14 +33,28 @@ import xsbti.compile.{ CompilerBridgeProvider, DependencyChanges, ScalaInstance 
  * the library JAR that all of them then compile against.
  */
 object SharedResourcesAcrossCompilers {
-  private final case class Compiler(name: String, library: Seq[Path], compiler: Seq[Path], bridge: Path)
+  private final case class Compiler(
+      name: String,
+      library: Seq[Path],
+      compiler: Seq[Path],
+      bridge: Path
+  )
 
-  private final class InMemory(id: String, content: Array[Byte]) extends BasicVirtualFileRef(id) with VirtualFile {
+  private final class InMemory(id: String, content: Array[Byte]) extends BasicVirtualFileRef(id)
+      with VirtualFile {
     def contentHash: Long = java.util.Arrays.hashCode(content).toLong
     def input: InputStream = new ByteArrayInputStream(content)
   }
 
   private val log: Logger = ConsoleLogger()
+
+  // What a compiler sees besides itself: the JDK, and the interfaces it shares with Zinc.
+  private val interfaces: ClassLoader =
+    new ClassLoader(ClassLoader.getSystemClassLoader.getParent) {
+      override def loadClass(name: String, resolve: Boolean): Class[?] =
+        if (name.startsWith("xsbti.")) getClass.getClassLoader.loadClass(name)
+        else super.loadClass(name, resolve)
+    }
 
   private val noChanges: DependencyChanges = new DependencyChanges {
     def isEmpty = true
@@ -50,8 +64,7 @@ object SharedResourcesAcrossCompilers {
   }
 
   private def analyzingCompiler(c: Compiler, shared: SharedCompilerResources): AnalyzingCompiler = {
-    def loader(paths: Seq[Path]) =
-      new URLClassLoader(paths.map(_.toUri.toURL).toArray, ClassLoader.getSystemClassLoader.getParent)
+    def loader(paths: Seq[Path]) = new URLClassLoader(paths.map(_.toUri.toURL).toArray, interfaces)
     val all = c.library ++ c.compiler
     val instance = new ScalaInstance(
       c.name,
@@ -67,7 +80,13 @@ object SharedResourcesAcrossCompilers {
       def fetchCompiledBridge(scalaInstance: XScalaInstance, logger: Logger): File = c.bridge.toFile
       def fetchScalaInstance(scalaVersion: String, logger: Logger): XScalaInstance = instance
     }
-    new AnalyzingCompiler(instance, provider, xsbti.compile.ClasspathOptionsUtil.manual, _ => (), None)
+    new AnalyzingCompiler(
+      instance,
+      provider,
+      xsbti.compile.ClasspathOptionsUtil.manual,
+      _ => (),
+      None
+    )
       .withResources(shared)
   }
 
@@ -107,12 +126,20 @@ object SharedResourcesAcrossCompilers {
   }
 
   private def openHandles(file: Path): Int =
-    Seq("lsof", "-p", java.lang.management.ManagementFactory.getRuntimeMXBean.getName.takeWhile(_ != '@')).!!.linesIterator.count(_.endsWith(file.toString))
+    Seq(
+      "lsof",
+      "-p",
+      java.lang.management.ManagementFactory.getRuntimeMXBean.getName.takeWhile(_ != '@')
+    ).!!.linesIterator.count(_.endsWith(file.toString))
 
   private def report(what: String, shared: SharedCompilerResources, library: Path): Unit = {
-    println(s"\n== $what: ${openHandles(library)} open handle(s) on ${library.getFileName}, ${shared.size} shared value(s)")
+    println(
+      s"\n== $what: ${openHandles(library)} open handle(s) on ${library.getFileName}, ${shared.size} shared value(s)"
+    )
     for ((kind, inputs, leases) <- shared.contents.sortBy(e => (e._1, e._2.mkString)))
-      println(f"   $kind%-20s leases=$leases  ${inputs.map(i => i.substring(i.lastIndexOf('/') + 1)).mkString(", ")}")
+      println(
+        f"   $kind%-20s leases=$leases  ${inputs.map(i => i.substring(i.lastIndexOf('/') + 1)).mkString(", ")}"
+      )
   }
 
   def main(args: Array[String]): Unit = {
@@ -128,7 +155,14 @@ object SharedResourcesAcrossCompilers {
     val scalacs = compilers.map(c => c -> analyzingCompiler(c, shared))
 
     val (first, firstScalac) = scalacs.head
-    compile(firstScalac, first, dir.resolve("lib-classes"), "Lib", "package lib\nobject Lib { def answer: Int = 42 }", Nil)
+    compile(
+      firstScalac,
+      first,
+      dir.resolve("lib-classes"),
+      "Lib",
+      "package lib\nobject Lib { def answer: Int = 42 }",
+      Nil
+    )
     val library = jar(dir.resolve("lib-classes"), dir.resolve("lib.jar"))
     val libraryFile: VirtualFile = PlainVirtualFile(library)
     shared.releaseUnused()
@@ -139,7 +173,8 @@ object SharedResourcesAcrossCompilers {
       compile(scalac, c, dir.resolve(s"out-${c.name}-$round"), "Use", use, Seq(libraryFile))
     report("after two compiles by each compiler", shared, library)
 
-    val inMemory = new InMemory(dir.resolve("not-on-disk.jar").toString, Files.readAllBytes(library))
+    val inMemory =
+      new InMemory(dir.resolve("not-on-disk.jar").toString, Files.readAllBytes(library))
     for ((c, scalac) <- scalacs)
       compile(scalac, c, dir.resolve(s"out-${c.name}-memory"), "Use", use, Seq(inMemory))
     report("after a compile by each against the same JAR held in memory", shared, library)
