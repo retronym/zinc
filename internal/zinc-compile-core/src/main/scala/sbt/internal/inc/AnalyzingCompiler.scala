@@ -49,14 +49,30 @@ final class AnalyzingCompiler(
     val provider: CompilerBridgeProvider,
     override val classpathOptions: ClasspathOptions,
     onArgsHandler: Seq[String] => Unit,
-    val classLoaderCache: Option[ClassLoaderCache]
+    val classLoaderCache: Option[ClassLoaderCache],
+    val resources: SharedCompilerResources
 ) extends ScalaCompiler {
+
+  def this(
+      scalaInstance: xsbti.compile.ScalaInstance,
+      provider: CompilerBridgeProvider,
+      classpathOptions: ClasspathOptions,
+      onArgsHandler: Seq[String] => Unit,
+      classLoaderCache: Option[ClassLoaderCache]
+  ) = this(
+    scalaInstance,
+    provider,
+    classpathOptions,
+    onArgsHandler,
+    classLoaderCache,
+    SharedCompilerResources.global
+  )
 
   /** Mechanism to work with compiler arguments. */
   private[this] val compArgs = new CompilerArguments(scalaInstance, classpathOptions)
 
   def onArgs(f: Seq[String] => Unit): AnalyzingCompiler =
-    new AnalyzingCompiler(scalaInstance, provider, classpathOptions, f, classLoaderCache)
+    new AnalyzingCompiler(scalaInstance, provider, classpathOptions, f, classLoaderCache, resources)
 
   def withClassLoaderCache(classLoaderCache: ClassLoaderCache) =
     new AnalyzingCompiler(
@@ -64,7 +80,19 @@ final class AnalyzingCompiler(
       provider,
       classpathOptions,
       onArgsHandler,
-      Some(classLoaderCache)
+      Some(classLoaderCache),
+      resources
+    )
+
+  /** Has compilers lease what they reuse between runs from `resources` rather than from the JVM-wide default. */
+  def withResources(resources: SharedCompilerResources): AnalyzingCompiler =
+    new AnalyzingCompiler(
+      scalaInstance,
+      provider,
+      classpathOptions,
+      onArgsHandler,
+      classLoaderCache,
+      resources
     )
 
   override def compile(
@@ -86,10 +114,13 @@ final class AnalyzingCompiler(
     // from the compiler cache (sbt/zinc#914)
     val loader = getCompilerLoader(log)
 
-    loadService(classOf[CompilerInterface2], loader) match {
+    // A bridge registers its `CompilerInterface3` as a service of its own, which an older Zinc never looks up
+    // and so never links.
+    loadService(classOf[CompilerInterface3], loader)
+      .orElse(loadService(classOf[CompilerInterface2], loader)) match {
       case Some(intf: CompilerInterface3) =>
         val resources =
-          SharedCompilerResources.global.forRun(classpath.toIndexedSeq, converter.toPath)
+          this.resources.forRun(classpath.toIndexedSeq, converter.toPath)
         intf.run(sources, changes, arguments, output, callback, reporter, progress, log, resources)
       case Some(intf) =>
         intf.run(sources, changes, arguments, output, callback, reporter, progress, log)

@@ -43,7 +43,7 @@ final class SharedCompilerResources(deferCloseMillis: Long) extends java.io.Clos
   private final class Entry(
       val key: Key,
       val versions: List[Object],
-      create: Supplier[_ <: AutoCloseable]
+      create: Supplier[? <: AutoCloseable]
   ) {
     var leases = 0
     var deferredClose: TimerTask = null
@@ -190,7 +190,10 @@ object SharedCompilerResources {
 
   /** Used by every `AnalyzingCompiler` in the JVM. */
   val global: SharedCompilerResources =
-    new SharedCompilerResources(java.lang.Long.getLong("zinc.compiler.resources.defer.close.ms", 1000L))
+    new SharedCompilerResources(java.lang.Long.getLong(
+      "zinc.compiler.resources.defer.close.ms",
+      1000L
+    ))
 
   private case class Attributes(lastModified: Object, size: Long, fileKey: Object)
 
