@@ -1,0 +1,220 @@
+/*
+ * Zinc - The incremental compiler for Scala.
+ * Copyright Scala Center, Lightbend, and Mark Harrah
+ *
+ * Licensed under Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * See the NOTICE file distributed with this work for
+ * additional information regarding copyright ownership.
+ */
+
+package sbt.internal.inc.javac;
+
+import java.io.*;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import javax.lang.model.element.Modifier;
+import javax.lang.model.element.NestingKind;
+import javax.tools.*;
+import javax.tools.JavaFileObject.Kind;
+
+/** javac's file manager, with the JARs and directories of the class path served from JAR indexes.
+ *
+ *  javac's own file manager reads the central directory of every class path JAR, through zipfs, each time one is
+ *  created, and Zinc creates one per compilation. Here a JAR is not opened until one of its files is read, and
+ *  then only at the offset its index recorded. Everything but listing and reading the class path is forwarded.
+ */
+public final class IndexedFileManager extends ForwardingJavaFileManager<StandardJavaFileManager> {
+  private final List<Object> classPath = new ArrayList<>(); // JarIndex, or the Path of a directory
+  private final List<JarIndex> indexes = new ArrayList<>();
+  private final List<File> unindexed = new ArrayList<>();
+  private final List<Path> entries;
+  private ClassLoader loader;
+
+  /** @param entries  the class path
+   *  @param cacheDir where the indexes are kept
+   */
+  public IndexedFileManager(StandardJavaFileManager delegate, List<Path> entries, Path cacheDir) throws IOException {
+    super(delegate);
+    this.entries = entries;
+    for (Path entry : entries) {
+      JarIndex index = null;
+      if (Files.isRegularFile(entry)) {
+        index = JarIndex.open(entry, cacheDir, false);
+        if (index != null && (index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); index = null; }
+      }
+      if (index != null) { classPath.add(index); indexes.add(index); }
+      else if (Files.isDirectory(entry)) classPath.add(entry);
+      else unindexed.add(entry.toFile());
+    }
+    // What the index does not cover (multi-release and zip64 JARs) is left to javac, after the indexed entries.
+    delegate.setLocation(StandardLocation.CLASS_PATH, unindexed);
+  }
+
+  @Override public Iterable<JavaFileObject> list(Location location, String packageName, Set<Kind> kinds, boolean recurse) throws IOException {
+    if (location != StandardLocation.CLASS_PATH) return super.list(location, packageName, kinds, recurse);
+    List<JavaFileObject> result = new ArrayList<>();
+    for (Object entry : classPath) {
+      if (entry instanceof JarIndex) {
+        JarIndex index = (JarIndex) entry;
+        int pkg = index.packageIndex(packageName);
+        if (pkg >= 0) list(index, pkg, kinds, recurse, result);
+      } else list((Path) entry, packageName, kinds, recurse, result);
+    }
+    if (!unindexed.isEmpty()) for (JavaFileObject f : super.list(location, packageName, kinds, recurse)) result.add(f);
+    return result;
+  }
+
+  private void list(JarIndex index, int pkg, Set<Kind> kinds, boolean recurse, List<JavaFileObject> result) {
+    int first = index.firstEntry(pkg), n = index.entryCount(pkg);
+    String pkgName = index.packageName(pkg);
+    for (int e = first; e < first + n; e++) {
+      Kind kind = kindOf(index.kind(e));
+      if (kinds.contains(kind)) result.add(new Entry(index, e, pkgName, index.entryName(e), kind));
+    }
+    if (recurse) for (int sub : index.subpackages(pkg)) list(index, sub, kinds, true, result);
+  }
+
+  private void list(Path dir, String packageName, Set<Kind> kinds, boolean recurse, List<JavaFileObject> result) throws IOException {
+    Path p = packageName.isEmpty() ? dir : dir.resolve(packageName.replace('.', '/'));
+    if (!Files.isDirectory(p)) return;
+    try (DirectoryStream<Path> stream = Files.newDirectoryStream(p)) {
+      for (Path f : stream) {
+        String name = f.getFileName().toString();
+        if (Files.isDirectory(f)) {
+          if (recurse) list(dir, packageName.isEmpty() ? name : packageName + "." + name, kinds, true, result);
+        } else {
+          Kind kind = name.endsWith(".class") ? Kind.CLASS : name.endsWith(".java") ? Kind.SOURCE : name.endsWith(".html") ? Kind.HTML : Kind.OTHER;
+          if (kinds.contains(kind)) result.add(new Entry(f, packageName, name, kind));
+        }
+      }
+    }
+  }
+
+  private static Kind kindOf(byte k) {
+    switch (k) {
+      case JarIndex.OTHER: case JarIndex.TASTY_FILE: return Kind.OTHER;
+      case JarIndex.JAVA_SOURCE: return Kind.SOURCE;
+      default: return Kind.CLASS;
+    }
+  }
+
+  @Override public String inferBinaryName(Location location, JavaFileObject file) {
+    if (file instanceof Entry) return ((Entry) file).binaryName();
+    return super.inferBinaryName(location, file);
+  }
+
+  @Override public boolean isSameFile(FileObject a, FileObject b) {
+    if (a instanceof Entry || b instanceof Entry) return a.equals(b);
+    return super.isSameFile(a, b);
+  }
+
+  @Override public boolean hasLocation(Location location) {
+    return location == StandardLocation.CLASS_PATH || super.hasLocation(location);
+  }
+
+  // An override on Java 9 and later, where JavaFileManager has this method.
+  public boolean contains(Location location, FileObject file) throws IOException {
+    if (file instanceof Entry) return location == StandardLocation.CLASS_PATH;
+    try {
+      return (Boolean) JavaFileManager.class.getMethod("contains", Location.class, FileObject.class).invoke(fileManager, location, file);
+    } catch (ReflectiveOperationException e) {
+      throw new IOException(e);
+    }
+  }
+
+  /** Annotation processors and plugins are loaded from the whole class path, which javac's file manager no longer has. */
+  @Override public ClassLoader getClassLoader(Location location) {
+    if (location != StandardLocation.CLASS_PATH) return super.getClassLoader(location);
+    if (loader == null) {
+      URL[] urls = new URL[entries.size()];
+      try {
+        for (int i = 0; i < urls.length; i++) urls[i] = entries.get(i).toUri().toURL();
+      } catch (java.net.MalformedURLException e) {
+        throw new IllegalArgumentException(e);
+      }
+      loader = new URLClassLoader(urls, ToolProvider.getSystemToolClassLoader());
+    }
+    return loader;
+  }
+
+  @Override public JavaFileObject getJavaFileForInput(Location location, String className, Kind kind) throws IOException {
+    if (location != StandardLocation.CLASS_PATH) return super.getJavaFileForInput(location, className, kind);
+    int dot = className.lastIndexOf('.');
+    String pkgName = dot < 0 ? "" : className.substring(0, dot);
+    String fileName = className.substring(dot + 1) + kind.extension;
+    for (Object entry : classPath) {
+      if (entry instanceof JarIndex) {
+        JarIndex index = (JarIndex) entry;
+        int pkg = index.packageIndex(pkgName);
+        int e = pkg < 0 ? -1 : index.findEntry(pkg, fileName);
+        if (e >= 0) return new Entry(index, e, pkgName, fileName, kind);
+      } else {
+        Path f = ((Path) entry).resolve(className.replace('.', '/') + kind.extension);
+        if (Files.isRegularFile(f)) return new Entry(f, pkgName, fileName, kind);
+      }
+    }
+    return unindexed.isEmpty() ? null : super.getJavaFileForInput(location, className, kind);
+  }
+
+  @Override public void close() throws IOException {
+    for (JarIndex index : indexes) index.close();
+    if (loader instanceof Closeable) ((Closeable) loader).close();
+    super.close();
+  }
+
+  /** A file of the class path: an entry of an indexed JAR, or a file of a directory. */
+  static final class Entry implements JavaFileObject {
+    private final JarIndex index;
+    private final int entry;
+    private final Path path;
+    private final String pkg, fileName;
+    private final Kind kind;
+
+    Entry(JarIndex index, int entry, String pkg, String fileName, Kind kind) {
+      this.index = index; this.entry = entry; this.path = null; this.pkg = pkg; this.fileName = fileName; this.kind = kind;
+    }
+    Entry(Path path, String pkg, String fileName, Kind kind) {
+      this.index = null; this.entry = -1; this.path = path; this.pkg = pkg; this.fileName = fileName; this.kind = kind;
+    }
+
+    String binaryName() {
+      String simple = fileName.substring(0, fileName.length() - kind.extension.length());
+      return pkg.isEmpty() ? simple : pkg + "." + simple;
+    }
+
+    @Override public Kind getKind() { return kind; }
+    @Override public boolean isNameCompatible(String simpleName, Kind k) { return k == kind && fileName.equals(simpleName + k.extension); }
+    @Override public NestingKind getNestingKind() { return null; }
+    @Override public Modifier getAccessLevel() { return null; }
+    @Override public URI toUri() {
+      if (path != null) return path.toUri();
+      String inner = pkg.isEmpty() ? fileName : pkg.replace('.', '/') + "/" + fileName;
+      return URI.create("jar:" + index.jar.toUri() + "!/" + inner);
+    }
+    @Override public String getName() { return path != null ? path.toString() : index.jar + "(" + fileName + ")"; }
+    @Override public InputStream openInputStream() throws IOException {
+      return path != null ? Files.newInputStream(path) : new ByteArrayInputStream(index.read(entry));
+    }
+    @Override public OutputStream openOutputStream() { throw new UnsupportedOperationException(); }
+    @Override public Reader openReader(boolean ignoreEncodingErrors) throws IOException { return new StringReader(getCharContent(ignoreEncodingErrors).toString()); }
+    @Override public CharSequence getCharContent(boolean ignoreEncodingErrors) throws IOException {
+      return new String(path != null ? Files.readAllBytes(path) : index.read(entry), StandardCharsets.UTF_8);
+    }
+    @Override public Writer openWriter() { throw new UnsupportedOperationException(); }
+    @Override public long getLastModified() { return 0; }
+    @Override public boolean delete() { return false; }
+    @Override public boolean equals(Object o) {
+      if (!(o instanceof Entry)) return false;
+      Entry e = (Entry) o;
+      return e.index == index && e.entry == entry && Objects.equals(e.path, path);
+    }
+    @Override public int hashCode() { return path != null ? path.hashCode() : System.identityHashCode(index) * 31 + entry; }
+    @Override public String toString() { return getName(); }
+  }
+}

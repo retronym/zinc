@@ -38,6 +38,8 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
   "Compiling a java file with local javac" should "compile a java file" in works(local)
   it should "issue errors and warnings" in findsErrors(local)
 
+  it should "read class path JARs through their indexes" in readsClasspathThroughIndexes()
+
   "Compiling a file with forked javac" should "compile a java file" in works(forked, forked = true)
   it should "issue errors and warnings" in findsErrors(forked)
   it should "yield the same errors as local javac" in forkSameAsLocal()
@@ -53,6 +55,33 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     analyzeStaticDifference("String", "\"1\"", "int", "1")
   it should "\"safe\" singleton type names " in
     analyzeStaticDifference("float", "0.123456789f", "0.123456789f")
+
+  def readsClasspathThroughIndexes() = IO.withTemporaryDirectory { dir =>
+    val libraryJar =
+      new File(classOf[Option[?]].getProtectionDomain.getCodeSource.getLocation.toURI)
+    assert(libraryJar.isFile)
+    val source = new File(dir, "UsesLibrary.java")
+    IO.write(
+      source,
+      "public class UsesLibrary { int n = scala.Option.apply(\"x\").toList().size(); }"
+    )
+    val out = new File(dir, "out")
+    val indexes = new File(dir, "indexes")
+    def run(): Boolean =
+      compile(local, Seq(source.toPath), Seq("-classpath", libraryJar.getPath), out.toPath)._1
+    System.setProperty("zinc.javac.jarindex", indexes.getPath)
+    try {
+      val first = run()
+      assert(first)
+      assert(new File(out, "UsesLibrary.class").exists)
+      // The index was written by the first compilation and is read by the second.
+      assert(indexes.list().length == 1)
+      val written = indexes.listFiles().head.lastModified
+      val second = run()
+      assert(second)
+      assert(indexes.listFiles().head.lastModified == written)
+    } finally { System.clearProperty("zinc.javac.jarindex"); () }
+  }
 
   def docWorks(compiler: XJavaTools) = IO.withTemporaryDirectory { out =>
     val (result, _) = doc(compiler, Seq(knownSampleGoodFile), Seq(), out.toPath)
