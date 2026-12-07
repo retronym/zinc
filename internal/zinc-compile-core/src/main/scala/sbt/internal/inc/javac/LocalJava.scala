@@ -56,19 +56,16 @@ import xsbti.compile.{
  */
 object LocalJava {
 
-  /** Where the indexes of class path JARs are kept, if javac is to read the class path through them. */
-  private[sbt] def jarIndexDirectory: Option[Path] =
-    Option(System.getProperty("zinc.javac.jarindex")).filter(_.nonEmpty).map(Paths.get(_))
-
   private val classpathOptions = Set("-classpath", "-cp", "--class-path")
 
   /**
-   * With a directory of JAR indexes, a file manager that serves the class path from them, and the options
+   * With a directory of JAR indexes (the build tool's, from its `SharedCompilerResources`), a file manager that serves the class path from them, and the options
    * without the class path. javac's own file manager reads every class path JAR again for each compilation.
    */
   private[sbt] def indexedClasspath(
       standard: StandardJavaFileManager,
-      options: Seq[String]
+      options: Seq[String],
+      jarIndexDirectory: Option[Path]
   ): (JavaFileManager, Seq[String]) = {
     val at = options.lastIndexWhere(classpathOptions)
     jarIndexDirectory match {
@@ -307,7 +304,12 @@ final class LocalJavadoc() extends XJavadoc {
  * Define the implementation of a Java compiler which delegates to the JVM
  * resident Java compiler.
  */
-final class LocalJavaCompiler(compiler: javax.tools.JavaCompiler) extends XJavaCompiler {
+final class LocalJavaCompiler(
+    compiler: javax.tools.JavaCompiler,
+    jarIndexDirectory: Option[Path]
+) extends XJavaCompiler {
+  def this(compiler: javax.tools.JavaCompiler) = this(compiler, None)
+
   override def supportsDirectToJar: Boolean = true
 
   override def run(
@@ -336,7 +338,7 @@ final class LocalJavaCompiler(compiler: javax.tools.JavaCompiler) extends XJavaC
     val (fileManager, javacOptions) = JarUtils.getOutputJar(output) match {
       case Some(outputJar) =>
         val (fileManager, options) =
-          LocalJava.indexedClasspath(standardFileManager, cleanedOptions.toSeq)
+          LocalJava.indexedClasspath(standardFileManager, cleanedOptions.toSeq, jarIndexDirectory)
         (new DirectToJarFileManager(outputJar, fileManager), options)
       case None =>
         output.getSingleOutputAsPath match {
@@ -351,7 +353,8 @@ final class LocalJavaCompiler(compiler: javax.tools.JavaCompiler) extends XJavaC
           }
         }
         val outputOption = CompilerArguments.outputOption(output)
-        val (indexed, options) = LocalJava.indexedClasspath(fileManager, cleanedOptions.toSeq)
+        val (indexed, options) =
+          LocalJava.indexedClasspath(fileManager, cleanedOptions.toSeq, jarIndexDirectory)
         (indexed, outputOption ++ options)
     }
 

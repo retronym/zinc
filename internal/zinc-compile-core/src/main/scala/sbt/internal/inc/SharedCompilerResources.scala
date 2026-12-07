@@ -35,8 +35,13 @@ import xsbti.compile.CompilerResources.Lease
  * @param deferCloseMillis How long a value that is no longer leased stays available for reuse.
  *                         Zero closes it at once. A negative value keeps it until `releaseUnused`,
  *                         `invalidate` or `close` is called.
+ * @param jarIndexDirectory Where the indexes of JARs are kept, if scalac and javac are to read JARs
+ *                          through them. Give the same resources to `JavaCompiler.local`.
  */
-final class SharedCompilerResources(deferCloseMillis: Long) extends java.io.Closeable {
+final class SharedCompilerResources(
+    deferCloseMillis: Long,
+    val jarIndexDirectory: Option[Path] = None
+) extends java.io.Closeable {
   import SharedCompilerResources._
 
   private case class Key(kind: String, key: Object, inputs: List[String])
@@ -91,6 +96,8 @@ final class SharedCompilerResources(deferCloseMillis: Long) extends java.io.Clos
       }
 
       def resolve(path: String): VirtualFile = byPath.getOrElse(path, null)
+
+      override def jarIndexDirectory(): Path = SharedCompilerResources.this.jarIndexDirectory.orNull
     }
 
   private def acquire[V <: AutoCloseable](
@@ -202,10 +209,10 @@ object SharedCompilerResources {
 
   /** Used by every `AnalyzingCompiler` in the JVM. */
   val global: SharedCompilerResources =
-    new SharedCompilerResources(java.lang.Long.getLong(
-      "zinc.compiler.resources.defer.close.ms",
-      1000L
-    ))
+    new SharedCompilerResources(
+      java.lang.Long.getLong("zinc.compiler.resources.defer.close.ms", 1000L),
+      Option(System.getProperty("zinc.jarindex")).filter(_.nonEmpty).map(java.nio.file.Paths.get(_))
+    )
 
   private case class Attributes(lastModified: Object, size: Long, fileKey: Object)
 

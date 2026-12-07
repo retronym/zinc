@@ -67,9 +67,12 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     )
     val out = new File(dir, "out")
     val indexes = new File(dir, "indexes")
+    // The build tool's resources carry the directory, for javac here and for scalac through the bridge.
+    val resources = new sbt.internal.inc.SharedCompilerResources(-1, Some(indexes.toPath))
+    assert(resources.forRun(Nil, _ => null).jarIndexDirectory() == indexes.toPath)
+    val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
     def run(): Boolean =
-      compile(local, Seq(source.toPath), Seq("-classpath", libraryJar.getPath), out.toPath)._1
-    System.setProperty("zinc.javac.jarindex", indexes.getPath)
+      compile(tools, Seq(source.toPath), Seq("-classpath", libraryJar.getPath), out.toPath)._1
     try {
       val first = run()
       assert(first)
@@ -80,7 +83,7 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
       val second = run()
       assert(second)
       assert(indexes.listFiles().head.lastModified == written)
-    } finally { System.clearProperty("zinc.javac.jarindex"); () }
+    } finally resources.close()
   }
 
   def docWorks(compiler: XJavaTools) = IO.withTemporaryDirectory { out =>
