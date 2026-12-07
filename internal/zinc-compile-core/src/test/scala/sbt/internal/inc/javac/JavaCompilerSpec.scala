@@ -39,6 +39,7 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
   it should "issue errors and warnings" in findsErrors(local)
 
   it should "read class path JARs through their indexes" in readsClasspathThroughIndexes()
+  it should "keep class path order when a JAR has no index" in keepsClasspathOrder()
 
   "Compiling a file with forked javac" should "compile a java file" in works(forked, forked = true)
   it should "issue errors and warnings" in findsErrors(forked)
@@ -83,6 +84,52 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
       val second = run()
       assert(second)
       assert(indexes.listFiles().head.lastModified == written)
+    } finally resources.close()
+  }
+
+  def keepsClasspathOrder() = IO.withTemporaryDirectory { dir =>
+    // A JAR with class p.C, which has one method. An entry under META-INF/versions leaves the JAR without an index.
+    def jarOfC(method: String, indexable: Boolean): File = {
+      val source = new File(dir, s"$method/p/C.java")
+      IO.write(source, s"package p; public class C { public int $method() { return 1; } }")
+      val classes = new File(dir, s"$method/classes")
+      val compiled = compile(local, Seq(source.toPath), Nil, classes.toPath)._1
+      assert(compiled)
+      val jar = new File(dir, s"$method.jar")
+      val out = new java.util.jar.JarOutputStream(new java.io.FileOutputStream(jar))
+      try {
+        out.putNextEntry(new java.util.zip.ZipEntry("p/C.class"))
+        out.write(IO.readBytes(new File(classes, "p/C.class")))
+        out.closeEntry()
+        if (!indexable) {
+          out.putNextEntry(new java.util.zip.ZipEntry("META-INF/versions/9/note.txt"))
+          out.closeEntry()
+        }
+      } finally out.close()
+      jar
+    }
+    val unindexed = jarOfC("unindexed", indexable = false)
+    val indexed = jarOfC("indexed", indexable = true)
+    val resources =
+      new sbt.internal.inc.SharedCompilerResources(-1, Some(new File(dir, "indexes").toPath))
+    val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
+    var n = 0
+    def compiles(classpath: Seq[File], method: String): Boolean = {
+      n += 1
+      val source = new File(dir, s"use$n/Use.java")
+      IO.write(source, s"public class Use { int n = new p.C().$method(); }")
+      val args = Seq("-classpath", classpath.map(_.getPath).mkString(File.pathSeparator))
+      compile(tools, Seq(source.toPath), args, new File(dir, s"use$n/out").toPath)._1
+    }
+    try {
+      val a = compiles(Seq(unindexed, indexed), "unindexed")
+      val b = compiles(Seq(unindexed, indexed), "indexed")
+      val c = compiles(Seq(indexed, unindexed), "indexed")
+      val d = compiles(Seq(indexed, unindexed), "unindexed")
+      assert(a)
+      assert(!b)
+      assert(c)
+      assert(!d)
     } finally resources.close()
   }
 

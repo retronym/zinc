@@ -28,9 +28,13 @@ import javax.tools.JavaFileObject.Kind;
  *  javac's own file manager reads the central directory of every class path JAR, through zipfs, each time one is
  *  created, and Zinc creates one per compilation. Here a JAR is not opened until one of its files is read, and
  *  then only at the offset its index recorded. Everything but listing and reading the class path is forwarded.
+ *
+ *  JARs that have no index (multi-release and zip64) are read by javac's file manager. Results from both are merged
+ *  in class path order, since the first entry with a class wins.
  */
 public final class IndexedFileManager extends ForwardingJavaFileManager<StandardJavaFileManager> {
-  private final List<Object> classPath = new ArrayList<>(); // JarIndex, or the Path of a directory
+  private final List<Object> classPath = new ArrayList<>(); // JarIndex, the Path of a directory, or Forwarded
+  private final Map<String, Path> unindexedByUri = new HashMap<>();
   private final List<JarIndex> indexes = new ArrayList<>();
   private final List<File> unindexed = new ArrayList<>();
   private final List<Path> entries;
@@ -50,23 +54,49 @@ public final class IndexedFileManager extends ForwardingJavaFileManager<Standard
       }
       if (index != null) { classPath.add(index); indexes.add(index); }
       else if (Files.isDirectory(entry)) classPath.add(entry);
-      else unindexed.add(entry.toFile());
+      else {
+        classPath.add(new Forwarded(entry));
+        unindexed.add(entry.toFile());
+        unindexedByUri.put(entry.toUri().normalize().toString(), entry);
+      }
     }
-    // What the index does not cover (multi-release and zip64 JARs) is left to javac, after the indexed entries.
     delegate.setLocation(StandardLocation.CLASS_PATH, unindexed);
+  }
+
+  /** A class path entry that javac's file manager reads. */
+  private static final class Forwarded {
+    final Path path;
+    Forwarded(Path path) { this.path = path; }
+  }
+
+  /** The class path entry that a file of javac's file manager came from, or null if it can't be told. */
+  private Path entryOf(FileObject file) {
+    String uri = file.toUri().normalize().toString();
+    int bang = uri.startsWith("jar:") ? uri.indexOf("!/") : -1;
+    return bang < 0 ? null : unindexedByUri.get(uri.substring(4, bang));
   }
 
   @Override public Iterable<JavaFileObject> list(Location location, String packageName, Set<Kind> kinds, boolean recurse) throws IOException {
     if (location != StandardLocation.CLASS_PATH) return super.list(location, packageName, kinds, recurse);
-    List<JavaFileObject> result = new ArrayList<>();
+    List<JavaFileObject> result = new ArrayList<>(), unplaced = new ArrayList<>();
+    Map<Path, List<JavaFileObject>> forwarded = new HashMap<>();
+    if (!unindexed.isEmpty())
+      for (JavaFileObject file : super.list(location, packageName, kinds, recurse)) {
+        Path entry = entryOf(file);
+        if (entry == null) unplaced.add(file);
+        else forwarded.computeIfAbsent(entry, k -> new ArrayList<>()).add(file);
+      }
     for (Object entry : classPath) {
       if (entry instanceof JarIndex) {
         JarIndex index = (JarIndex) entry;
         int pkg = index.packageIndex(packageName);
         if (pkg >= 0) list(index, pkg, kinds, recurse, result);
+      } else if (entry instanceof Forwarded) {
+        List<JavaFileObject> files = forwarded.get(((Forwarded) entry).path);
+        if (files != null) result.addAll(files);
       } else list((Path) entry, packageName, kinds, recurse, result);
     }
-    if (!unindexed.isEmpty()) for (JavaFileObject f : super.list(location, packageName, kinds, recurse)) result.add(f);
+    result.addAll(unplaced);
     return result;
   }
 
@@ -148,18 +178,23 @@ public final class IndexedFileManager extends ForwardingJavaFileManager<Standard
     int dot = className.lastIndexOf('.');
     String pkgName = dot < 0 ? "" : className.substring(0, dot);
     String fileName = className.substring(dot + 1) + kind.extension;
+    // javac's file manager returns the file of the first of its entries that has the class.
+    JavaFileObject forwarded = unindexed.isEmpty() ? null : super.getJavaFileForInput(location, className, kind);
+    Path forwardedEntry = forwarded == null ? null : entryOf(forwarded);
     for (Object entry : classPath) {
       if (entry instanceof JarIndex) {
         JarIndex index = (JarIndex) entry;
         int pkg = index.packageIndex(pkgName);
         int e = pkg < 0 ? -1 : index.findEntry(pkg, fileName);
         if (e >= 0) return new Entry(index, e, pkgName, fileName, kind);
+      } else if (entry instanceof Forwarded) {
+        if (((Forwarded) entry).path.equals(forwardedEntry)) return forwarded;
       } else {
         Path f = ((Path) entry).resolve(className.replace('.', '/') + kind.extension);
         if (Files.isRegularFile(f)) return new Entry(f, pkgName, fileName, kind);
       }
     }
-    return unindexed.isEmpty() ? null : super.getJavaFileForInput(location, className, kind);
+    return forwarded;
   }
 
   @Override public void close() throws IOException {
