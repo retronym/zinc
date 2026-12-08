@@ -191,15 +191,119 @@ public final class IndexedFileManager extends ForwardingJavaFileManager<Standard
   @Override public ClassLoader getClassLoader(Location location) {
     if (location != StandardLocation.CLASS_PATH) return super.getClassLoader(location);
     if (loader == null) {
-      URL[] urls = new URL[entries.size()];
+      // The parent that javac's file manager gives its class loaders: the loader of javac itself, which has the
+      // processing and plugin APIs.
+      ClassLoader javac = fileManager.getClass().getClassLoader();
+      loader = new IndexedClassLoader(classPath, javac != null ? javac : ClassLoader.getSystemClassLoader());
+    }
+    return loader;
+  }
+
+  /** Loads from the class path by its indexes.
+   *
+   *  javac looks on the class path for plugins and annotation processors in every compilation, as service files
+   *  under `META-INF`. A `URLClassLoader` opens every JAR to see whether it has one. An index answers that, so a
+   *  JAR is opened only to read a file that it has.
+   */
+  static final class IndexedClassLoader extends java.security.SecureClassLoader implements Closeable {
+    private final List<Object> classPath;
+    // For the entries that have no index, each on its own so that the order of the class path holds.
+    private final Map<Object, URLClassLoader> unindexed = new HashMap<>();
+
+    IndexedClassLoader(List<Object> classPath, ClassLoader parent) {
+      super(parent);
+      this.classPath = classPath;
+    }
+
+    private synchronized URLClassLoader unindexed(Object entry) {
+      URLClassLoader l = unindexed.get(entry);
+      if (l == null) {
+        Path path = entry instanceof Forwarded ? ((Forwarded) entry).path : (Path) entry;
+        try {
+          l = new URLClassLoader(new URL[] { path.toUri().toURL() }, null);
+        } catch (java.net.MalformedURLException e) {
+          throw new IllegalArgumentException(e);
+        }
+        unindexed.put(entry, l);
+      }
+      return l;
+    }
+
+    // The entry of an index for a resource name, or -1.
+    private static int find(JarIndex index, String name) {
+      int slash = name.lastIndexOf('/');
+      int pkg = slash < 0 ? JarIndex.ROOT : index.packageIndex(name.substring(0, slash).replace('/', '.'));
+      return pkg < 0 ? -1 : index.findEntry(pkg, name.substring(slash + 1));
+    }
+
+    private static URL url(JarIndex index, String name) {
       try {
-        for (int i = 0; i < urls.length; i++) urls[i] = entries.get(i).toUri().toURL();
+        return new URL("jar:" + index.jar.toUri() + "!/" + name);
       } catch (java.net.MalformedURLException e) {
         throw new IllegalArgumentException(e);
       }
-      loader = new URLClassLoader(urls, ToolProvider.getSystemToolClassLoader());
     }
-    return loader;
+
+    @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+      String file = name.replace('.', '/') + ".class";
+      try {
+        for (Object entry : classPath) {
+          byte[] bytes = null;
+          URL source;
+          if (entry instanceof JarIndex) {
+            JarIndex index = (JarIndex) entry;
+            int e = find(index, file);
+            if (e >= 0) bytes = index.read(e);
+            source = index.jar.toUri().toURL();
+          } else {
+            URLClassLoader l = unindexed(entry);
+            try (InputStream in = l.getResourceAsStream(file)) {
+              if (in != null) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                for (int n = in.read(buffer); n >= 0; n = in.read(buffer)) out.write(buffer, 0, n);
+                bytes = out.toByteArray();
+              }
+            }
+            source = l.getURLs()[0];
+          }
+          if (bytes != null) {
+            int dot = name.lastIndexOf('.');
+            if (dot > 0 && getPackage(name.substring(0, dot)) == null)
+              try { definePackage(name.substring(0, dot), null, null, null, null, null, null, null); } catch (IllegalArgumentException raced) { /* defined meanwhile */ }
+            return defineClass(name, bytes, 0, bytes.length, new java.security.CodeSource(source, (java.security.cert.Certificate[]) null));
+          }
+        }
+      } catch (IOException e) {
+        throw new ClassNotFoundException(name, e);
+      }
+      throw new ClassNotFoundException(name);
+    }
+
+    @Override protected URL findResource(String name) {
+      for (Object entry : classPath) {
+        URL found = entry instanceof JarIndex ? (find((JarIndex) entry, name) >= 0 ? url((JarIndex) entry, name) : null) : unindexed(entry).findResource(name);
+        if (found != null) return found;
+      }
+      return null;
+    }
+
+    @Override protected Enumeration<URL> findResources(String name) throws IOException {
+      List<URL> found = new ArrayList<>();
+      for (Object entry : classPath) {
+        if (entry instanceof JarIndex) {
+          if (find((JarIndex) entry, name) >= 0) found.add(url((JarIndex) entry, name));
+        } else found.addAll(Collections.list(unindexed(entry).findResources(name)));
+      }
+      return Collections.enumeration(found);
+    }
+
+    @Override public synchronized void close() throws IOException {
+      for (URLClassLoader l : unindexed.values()) l.close();
+      unindexed.clear();
+    }
+
+    static { ClassLoader.registerAsParallelCapable(); }
   }
 
   @Override public JavaFileObject getJavaFileForInput(Location location, String className, Kind kind) throws IOException {

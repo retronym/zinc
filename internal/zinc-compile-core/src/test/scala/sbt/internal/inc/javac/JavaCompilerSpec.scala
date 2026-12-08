@@ -41,6 +41,12 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
   it should "read class path JARs through their indexes" in readsClasspathThroughIndexes()
   it should "read class path JARs through one pack of indexes" in readsClasspathThroughThePack()
   it should "keep class path order when a JAR has no index" in keepsClasspathOrder()
+  it should "run an annotation processor found on the indexed class path" in runsAProcessorOfTheClasspath(
+    indexable = true
+  )
+  it should "run an annotation processor of a JAR that has no index" in runsAProcessorOfTheClasspath(
+    indexable = false
+  )
   it should "follow the Class-Path of a manifest" in followsManifestClasspath()
 
   "Compiling a file with forked javac" should "compile a java file" in works(forked, forked = true)
@@ -106,6 +112,78 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
         assert(indexes.listFiles().head.length == size)
       } finally others.close()
     } finally resources.close()
+  }
+
+  // javac finds processors as services on the class path, and loads them and what they use from it.
+  def runsAProcessorOfTheClasspath(indexable: Boolean) = IO.withTemporaryDirectory { dir =>
+    val processor = new File(dir, "proc/proc/P.java")
+    IO.write(
+      processor,
+      """package proc;
+        |@javax.annotation.processing.SupportedAnnotationTypes("*")
+        |public class P extends javax.annotation.processing.AbstractProcessor {
+        |  public javax.lang.model.SourceVersion getSupportedSourceVersion() { return javax.lang.model.SourceVersion.latest(); }
+        |  public boolean process(java.util.Set<? extends javax.lang.model.element.TypeElement> annotations, javax.annotation.processing.RoundEnvironment round) {
+        |    if (round.processingOver())
+        |      try (java.io.Writer w = processingEnv.getFiler().createResource(javax.tools.StandardLocation.CLASS_OUTPUT, "", "processed.txt").openWriter()) {
+        |        w.append(new Helper().text()).append(new p.C().used() == 1 ? "+dependency" : "");
+        |      } catch (java.io.IOException e) { throw new RuntimeException(e); }
+        |    return false;
+        |  }
+        |}
+        |class Helper { String text() { return "helper"; } }
+        |""".stripMargin
+    )
+    // What the processor uses is in another JAR, later on the class path.
+    val dependency = jarOfC(dir, "used", indexable = true)
+    val classes = new File(dir, "proc/classes")
+    val compiled = compile(
+      local,
+      Seq(processor.toPath),
+      Seq("-classpath", dependency.getPath, "-proc:none"),
+      classes.toPath
+    )._1
+    assert(compiled)
+    val jar = new File(dir, "processor.jar")
+    val out = new java.util.jar.JarOutputStream(new java.io.FileOutputStream(jar))
+    try {
+      for (name <- List("proc/P.class", "proc/Helper.class")) {
+        out.putNextEntry(new java.util.zip.ZipEntry(name))
+        out.write(IO.readBytes(new File(classes, name)))
+        out.closeEntry()
+      }
+      out.putNextEntry(
+        new java.util.zip.ZipEntry("META-INF/services/javax.annotation.processing.Processor")
+      )
+      out.write("proc.P\n".getBytes)
+      out.closeEntry()
+      if (!indexable) {
+        out.putNextEntry(new java.util.zip.ZipEntry("META-INF/versions/9/note.txt"))
+        out.closeEntry()
+      }
+    } finally out.close()
+
+    val source = new File(dir, "Subject.java")
+    IO.write(source, "public class Subject { }")
+    for (pack <- List(false, true)) {
+      val resources = new sbt.internal.inc.SharedCompilerResources(
+        -1,
+        Some(new File(dir, s"indexes-$pack").toPath),
+        pack
+      )
+      val target = new File(dir, s"out-$pack")
+      try {
+        val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
+        val (ok, problems) = compile(
+          tools,
+          Seq(source.toPath),
+          Seq("-classpath", Seq(jar, dependency).map(_.getPath).mkString(File.pathSeparator)),
+          target.toPath
+        )
+        assert(ok, problems.mkString("; "))
+        assert(IO.read(new File(target, "processed.txt")) == "helper+dependency")
+      } finally resources.close()
+    }
   }
 
   // A JAR with class p.C, which has one method. An entry under META-INF/versions leaves the JAR without an index.
