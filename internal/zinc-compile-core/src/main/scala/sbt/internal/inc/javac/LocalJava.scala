@@ -56,6 +56,34 @@ import xsbti.compile.{
  */
 object LocalJava {
 
+  private val classpathOptions = Set("-classpath", "-cp", "--class-path")
+
+  /**
+   * With a directory of JAR indexes (the build tool's, from its `SharedCompilerResources`), a file manager that serves the class path from them, and the options
+   * without the class path. javac's own file manager reads every class path JAR again for each compilation.
+   */
+  private[sbt] def indexedClasspath(
+      standard: StandardJavaFileManager,
+      options: Seq[String],
+      jarIndexDirectory: Option[Path],
+      jarIndexPack: Option[JarIndexPack] = None
+  ): (JavaFileManager, Seq[String]) = {
+    val at = options.lastIndexWhere(classpathOptions)
+    jarIndexDirectory match {
+      case Some(directory) if at >= 0 && at + 1 < options.length =>
+        val entries =
+          options(at + 1).split(java.io.File.pathSeparator).iterator.filter(_.nonEmpty).map(
+            Paths.get(_)
+          ).toList
+        // An earlier class path option is overridden by the last one, as in javac.
+        val rest = options.zipWithIndex.collect {
+          case (o, i) if !(classpathOptions(o) || (i > 0 && classpathOptions(options(i - 1)))) => o
+        }
+        (new IndexedFileManager(standard, entries.asJava, directory, jarIndexPack.orNull), rest)
+      case _ => (standard, options)
+    }
+  }
+
   /** True if we can call a forked Javadoc. */
   def hasLocalJavadoc: Boolean = javadocTool.isDefined
 
@@ -277,7 +305,15 @@ final class LocalJavadoc() extends XJavadoc {
  * Define the implementation of a Java compiler which delegates to the JVM
  * resident Java compiler.
  */
-final class LocalJavaCompiler(compiler: javax.tools.JavaCompiler) extends XJavaCompiler {
+final class LocalJavaCompiler(
+    compiler: javax.tools.JavaCompiler,
+    jarIndexDirectory: Option[Path],
+    jarIndexPack: Option[JarIndexPack]
+) extends XJavaCompiler {
+  def this(compiler: javax.tools.JavaCompiler, jarIndexDirectory: Option[Path]) =
+    this(compiler, jarIndexDirectory, None)
+  def this(compiler: javax.tools.JavaCompiler) = this(compiler, None, None)
+
   override def supportsDirectToJar: Boolean = true
 
   override def run(
@@ -305,7 +341,14 @@ final class LocalJavaCompiler(compiler: javax.tools.JavaCompiler) extends XJavaC
 
     val (fileManager, javacOptions) = JarUtils.getOutputJar(output) match {
       case Some(outputJar) =>
-        (new DirectToJarFileManager(outputJar, standardFileManager), cleanedOptions.toSeq)
+        val (fileManager, options) =
+          LocalJava.indexedClasspath(
+            standardFileManager,
+            cleanedOptions.toSeq,
+            jarIndexDirectory,
+            jarIndexPack
+          )
+        (new DirectToJarFileManager(outputJar, fileManager), options)
       case None =>
         output.getSingleOutputAsPath match {
           case p if p.isPresent => Files.createDirectories(p.get)
@@ -319,7 +362,14 @@ final class LocalJavaCompiler(compiler: javax.tools.JavaCompiler) extends XJavaC
           }
         }
         val outputOption = CompilerArguments.outputOption(output)
-        (fileManager, outputOption ++ cleanedOptions)
+        val (indexed, options) =
+          LocalJava.indexedClasspath(
+            fileManager,
+            cleanedOptions.toSeq,
+            jarIndexDirectory,
+            jarIndexPack
+          )
+        (indexed, outputOption ++ options)
     }
 
     val jfiles = sources.toList.map(LocalJava.toFileObject)

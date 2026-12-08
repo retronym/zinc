@@ -38,6 +38,17 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
   "Compiling a java file with local javac" should "compile a java file" in works(local)
   it should "issue errors and warnings" in findsErrors(local)
 
+  it should "read class path JARs through their indexes" in readsClasspathThroughIndexes()
+  it should "read class path JARs through one pack of indexes" in readsClasspathThroughThePack()
+  it should "keep class path order when a JAR has no index" in keepsClasspathOrder()
+  it should "run an annotation processor found on the indexed class path" in runsAProcessorOfTheClasspath(
+    indexable = true
+  )
+  it should "run an annotation processor of a JAR that has no index" in runsAProcessorOfTheClasspath(
+    indexable = false
+  )
+  it should "follow the Class-Path of a manifest" in followsManifestClasspath()
+
   "Compiling a file with forked javac" should "compile a java file" in works(forked, forked = true)
   it should "issue errors and warnings" in findsErrors(forked)
   it should "yield the same errors as local javac" in forkSameAsLocal()
@@ -53,6 +64,220 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     analyzeStaticDifference("String", "\"1\"", "int", "1")
   it should "\"safe\" singleton type names " in
     analyzeStaticDifference("float", "0.123456789f", "0.123456789f")
+
+  def readsClasspathThroughIndexes() = readsClasspathThroughIndexesIn(pack = false)
+  def readsClasspathThroughThePack() = readsClasspathThroughIndexesIn(pack = true)
+
+  def readsClasspathThroughIndexesIn(pack: Boolean) = IO.withTemporaryDirectory { dir =>
+    val libraryJar =
+      new File(classOf[Option[?]].getProtectionDomain.getCodeSource.getLocation.toURI)
+    assert(libraryJar.isFile)
+    val source = new File(dir, "UsesLibrary.java")
+    IO.write(
+      source,
+      "public class UsesLibrary { int n = scala.Option.apply(\"x\").toList().size(); }"
+    )
+    val out = new File(dir, "out")
+    val indexes = new File(dir, "indexes")
+    // The build tool's resources carry the directory, for javac here and for scalac through the bridge.
+    val resources = new sbt.internal.inc.SharedCompilerResources(-1, Some(indexes.toPath), pack)
+    assert(resources.forRun(Nil, _ => null).jarIndexDirectory() == indexes.toPath)
+    assert(resources.forRun(Nil, _ => null).jarIndexPack() == pack)
+    val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
+    def run(): Boolean =
+      compile(tools, Seq(source.toPath), Seq("-classpath", libraryJar.getPath), out.toPath)._1
+    try {
+      val first = run()
+      assert(first)
+      assert(new File(out, "UsesLibrary.class").exists)
+      // The index was written by the first compilation and is read by the second.
+      assert(indexes.list().length == 1)
+      assert(indexes.list().head.endsWith(if (pack) ".sjpk" else ".sjix"))
+      val written = indexes.listFiles().head.lastModified
+      val size = indexes.listFiles().head.length
+      val second = run()
+      assert(second)
+      assert(indexes.listFiles().head.lastModified == written)
+      assert(indexes.listFiles().head.length == size)
+      // And by the javac of another build tool process.
+      val others = new sbt.internal.inc.SharedCompilerResources(-1, Some(indexes.toPath), pack)
+      try {
+        val third = compile(
+          JavaTools(JavaCompiler.local(others).get, Javadoc.fork()),
+          Seq(source.toPath),
+          Seq("-classpath", libraryJar.getPath),
+          out.toPath
+        )._1
+        assert(third)
+        assert(indexes.listFiles().head.length == size)
+      } finally others.close()
+    } finally resources.close()
+  }
+
+  // javac finds processors as services on the class path, and loads them and what they use from it.
+  def runsAProcessorOfTheClasspath(indexable: Boolean) = IO.withTemporaryDirectory { dir =>
+    val processor = new File(dir, "proc/proc/P.java")
+    IO.write(
+      processor,
+      """package proc;
+        |@javax.annotation.processing.SupportedAnnotationTypes("*")
+        |public class P extends javax.annotation.processing.AbstractProcessor {
+        |  public javax.lang.model.SourceVersion getSupportedSourceVersion() { return javax.lang.model.SourceVersion.latest(); }
+        |  public boolean process(java.util.Set<? extends javax.lang.model.element.TypeElement> annotations, javax.annotation.processing.RoundEnvironment round) {
+        |    if (round.processingOver())
+        |      try (java.io.Writer w = processingEnv.getFiler().createResource(javax.tools.StandardLocation.CLASS_OUTPUT, "", "processed.txt").openWriter()) {
+        |        w.append(new Helper().text()).append(new p.C().used() == 1 ? "+dependency" : "");
+        |      } catch (java.io.IOException e) { throw new RuntimeException(e); }
+        |    return false;
+        |  }
+        |}
+        |class Helper { String text() { return "helper"; } }
+        |""".stripMargin
+    )
+    // What the processor uses is in another JAR, later on the class path.
+    val dependency = jarOfC(dir, "used", indexable = true)
+    val classes = new File(dir, "proc/classes")
+    val compiled = compile(
+      local,
+      Seq(processor.toPath),
+      Seq("-classpath", dependency.getPath, "-proc:none"),
+      classes.toPath
+    )._1
+    assert(compiled)
+    val jar = new File(dir, "processor.jar")
+    val out = new java.util.jar.JarOutputStream(new java.io.FileOutputStream(jar))
+    try {
+      for (name <- List("proc/P.class", "proc/Helper.class")) {
+        out.putNextEntry(new java.util.zip.ZipEntry(name))
+        out.write(IO.readBytes(new File(classes, name)))
+        out.closeEntry()
+      }
+      out.putNextEntry(
+        new java.util.zip.ZipEntry("META-INF/services/javax.annotation.processing.Processor")
+      )
+      out.write("proc.P\n".getBytes)
+      out.closeEntry()
+      if (!indexable) {
+        out.putNextEntry(new java.util.zip.ZipEntry("META-INF/versions/9/note.txt"))
+        out.closeEntry()
+      }
+    } finally out.close()
+
+    val source = new File(dir, "Subject.java")
+    IO.write(source, "public class Subject { }")
+    for (pack <- List(false, true)) {
+      val resources = new sbt.internal.inc.SharedCompilerResources(
+        -1,
+        Some(new File(dir, s"indexes-$pack").toPath),
+        pack
+      )
+      val target = new File(dir, s"out-$pack")
+      try {
+        val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
+        val (ok, problems) = compile(
+          tools,
+          Seq(source.toPath),
+          Seq("-classpath", Seq(jar, dependency).map(_.getPath).mkString(File.pathSeparator)),
+          target.toPath
+        )
+        assert(ok, problems.mkString("; "))
+        assert(IO.read(new File(target, "processed.txt")) == "helper+dependency")
+      } finally resources.close()
+    }
+  }
+
+  // A JAR with class p.C, which has one method. An entry under META-INF/versions leaves the JAR without an index.
+  def jarOfC(dir: File, method: String, indexable: Boolean): File = {
+    val source = new File(dir, s"$method/p/C.java")
+    IO.write(source, s"package p; public class C { public int $method() { return 1; } }")
+    val classes = new File(dir, s"$method/classes")
+    val compiled = compile(local, Seq(source.toPath), Nil, classes.toPath)._1
+    assert(compiled)
+    val jar = new File(dir, s"$method.jar")
+    val out = new java.util.jar.JarOutputStream(new java.io.FileOutputStream(jar))
+    try {
+      out.putNextEntry(new java.util.zip.ZipEntry("p/C.class"))
+      out.write(IO.readBytes(new File(classes, "p/C.class")))
+      out.closeEntry()
+      // The pickle that a pipelined scalac writes beside a class is not a class to javac.
+      out.putNextEntry(new java.util.zip.ZipEntry("p/C.sig"))
+      out.write(Array[Byte](1, 2, 3))
+      out.closeEntry()
+      if (!indexable) {
+        out.putNextEntry(new java.util.zip.ZipEntry("META-INF/versions/9/note.txt"))
+        out.closeEntry()
+      }
+    } finally out.close()
+    jar
+  }
+
+  def followsManifestClasspath() = IO.withTemporaryDirectory { dir =>
+    // A JAR with no entries but a manifest that lists others.
+    def pathingJar(name: String, classPath: String): File = {
+      val manifest = new java.util.jar.Manifest()
+      manifest.getMainAttributes.put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0")
+      manifest.getMainAttributes.put(java.util.jar.Attributes.Name.CLASS_PATH, classPath)
+      val jar = new File(dir, name)
+      new java.util.jar.JarOutputStream(new java.io.FileOutputStream(jar), manifest).close()
+      jar
+    }
+    jarOfC(dir, "listed", indexable = true)
+    val nested = jarOfC(dir, "nested", indexable = true)
+    val later = jarOfC(dir, "later", indexable = true)
+    // A relative entry, one that is missing, and a `file:` URL of a JAR that lists another.
+    val inner = pathingJar("inner.jar", s"${nested.toURI} listed.jar")
+    val pathing = pathingJar("pathing.jar", s"listed.jar missing.jar ${inner.toURI}")
+    val resources =
+      new sbt.internal.inc.SharedCompilerResources(-1, Some(new File(dir, "indexes").toPath))
+    val indexed = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
+    var n = 0
+    def compiles(tools: XJavaTools, classpath: Seq[File], method: String): Boolean = {
+      n += 1
+      val source = new File(dir, s"use$n/Use.java")
+      IO.write(source, s"public class Use { int n = new p.C().$method(); }")
+      val args = Seq("-classpath", classpath.map(_.getPath).mkString(File.pathSeparator))
+      compile(tools, Seq(source.toPath), args, new File(dir, s"use$n/out").toPath)._1
+    }
+    try {
+      // With an index as without one: the entries of a manifest come right after its JAR, in order.
+      val results =
+        for (tools <- Seq(local, indexed))
+          yield Seq(
+            compiles(tools, Seq(pathing), "listed"),
+            compiles(tools, Seq(pathing), "nested"),
+            compiles(tools, Seq(inner), "nested"),
+            compiles(tools, Seq(pathing, later), "listed"),
+            compiles(tools, Seq(later, pathing), "later")
+          )
+      assert(results == Seq.fill(2)(Seq(true, false, true, true, true)))
+    } finally resources.close()
+  }
+
+  def keepsClasspathOrder() = IO.withTemporaryDirectory { dir =>
+    val unindexed = jarOfC(dir, "unindexed", indexable = false)
+    val indexed = jarOfC(dir, "indexed", indexable = true)
+    val resources =
+      new sbt.internal.inc.SharedCompilerResources(-1, Some(new File(dir, "indexes").toPath))
+    val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
+    var n = 0
+    def compiles(classpath: Seq[File], method: String): Boolean = {
+      n += 1
+      val source = new File(dir, s"use$n/Use.java")
+      IO.write(source, s"public class Use { int n = new p.C().$method(); }")
+      val args = Seq("-classpath", classpath.map(_.getPath).mkString(File.pathSeparator))
+      compile(tools, Seq(source.toPath), args, new File(dir, s"use$n/out").toPath)._1
+    }
+    try {
+      val a = compiles(Seq(unindexed, indexed), "unindexed")
+      val b = compiles(Seq(unindexed, indexed), "indexed")
+      val c = compiles(Seq(indexed, unindexed), "indexed")
+      val d = compiles(Seq(indexed, unindexed), "unindexed")
+      assert(a)
+      assert(!b)
+      assert(c)
+      assert(!d)
+    } finally resources.close()
+  }
 
   def docWorks(compiler: XJavaTools) = IO.withTemporaryDirectory { out =>
     val (result, _) = doc(compiler, Seq(knownSampleGoodFile), Seq(), out.toPath)

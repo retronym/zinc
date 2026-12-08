@@ -53,6 +53,19 @@ public interface CompilerResources {
    */
   VirtualFile resolve(String path);
 
+  /** The directory of JAR indexes, or `null` if compilers are not to read JARs through them.
+   *
+   *  An index is a file per JAR that holds its package tree and where each of its files is, so that the central
+   *  directory of a JAR is read once per machine and not once per JVM or per javac file manager. The build tool
+   *  owns the directory: scalac and javac both read and write it.
+   */
+  default java.nio.file.Path jarIndexDirectory() { return null; }
+
+  /** Whether the indexes of `jarIndexDirectory` are kept in one file, which a compiler maps once, and not in a
+   *  file per JAR. For a class path of many JARs.
+   */
+  default boolean jarIndexPack() { return false; }
+
   /** One compiler's hold on a value. */
   interface Lease<V> extends AutoCloseable {
     V value();

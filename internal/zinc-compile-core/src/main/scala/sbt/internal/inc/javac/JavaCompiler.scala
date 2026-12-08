@@ -70,10 +70,13 @@ object JavaTools {
 object JavaCompiler {
 
   /** Returns a local compiler, if the current runtime supports it. */
-  def local: Option[XJavacompiler] = {
+  def local: Option[XJavacompiler] = local(sbt.internal.inc.SharedCompilerResources.global)
+
+  /** As `local`, reading class path JARs through the indexes of `resources`, if it has a directory for them. */
+  def local(resources: sbt.internal.inc.SharedCompilerResources): Option[XJavacompiler] = {
     Option(javax.tools.ToolProvider.getSystemJavaCompiler).map {
       (compiler: javax.tools.JavaCompiler) =>
-        new LocalJavaCompiler(compiler)
+        new LocalJavaCompiler(compiler, resources.jarIndexDirectory, resources.javacJarIndexPack)
     }
   }
 
