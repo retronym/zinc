@@ -46,21 +46,36 @@ public final class IndexedFileManager extends ForwardingJavaFileManager<Standard
   public IndexedFileManager(StandardJavaFileManager delegate, List<Path> entries, Path cacheDir) throws IOException {
     super(delegate);
     this.entries = entries;
-    for (Path entry : entries) {
-      JarIndex index = null;
-      if (Files.isRegularFile(entry)) {
-        index = JarIndex.open(entry, cacheDir, false);
-        if (index != null && (index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); index = null; }
-      }
-      if (index != null) { classPath.add(index); indexes.add(index); }
-      else if (Files.isDirectory(entry)) classPath.add(entry);
-      else {
-        classPath.add(new Forwarded(entry));
-        unindexed.add(entry.toFile());
-        unindexedByUri.put(entry.toUri().normalize().toString(), entry);
+    Set<Path> seen = new HashSet<>();
+    for (Path entry : entries) addClassPathEntry(entry, cacheDir, seen, true);
+    delegate.setLocation(StandardLocation.CLASS_PATH, unindexed);
+  }
+
+  /** Adds an entry of the class path and, after it, the entries that its manifest lists, as javac does. An entry
+   *  is added once, where it is first met.
+   *
+   *  @param given whether the entry is one that the class path was given with: one that a manifest lists is left
+   *               out if it does not exist
+   */
+  private void addClassPathEntry(Path entry, Path cacheDir, Set<Path> seen, boolean given) throws IOException {
+    if (!seen.add(entry.toAbsolutePath().normalize())) return;
+    List<Path> listed = Collections.emptyList();
+    JarIndex index = null;
+    if (Files.isRegularFile(entry)) {
+      index = JarIndex.open(entry, cacheDir, false);
+      if (index != null) {
+        listed = index.classPath();
+        if ((index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); index = null; }
       }
     }
-    delegate.setLocation(StandardLocation.CLASS_PATH, unindexed);
+    if (index != null) { classPath.add(index); indexes.add(index); }
+    else if (Files.isDirectory(entry)) classPath.add(entry);
+    else if (given || Files.exists(entry)) {
+      classPath.add(new Forwarded(entry));
+      unindexed.add(entry.toFile());
+      unindexedByUri.put(entry.toUri().normalize().toString(), entry);
+    }
+    for (Path next : listed) addClassPathEntry(next, cacheDir, seen, false);
   }
 
   /** A class path entry that javac's file manager reads. */
@@ -102,12 +117,16 @@ public final class IndexedFileManager extends ForwardingJavaFileManager<Standard
 
   private void list(JarIndex index, int pkg, Set<Kind> kinds, boolean recurse, List<JavaFileObject> result) {
     int first = index.firstEntry(pkg), n = index.entryCount(pkg);
-    String pkgName = index.packageName(pkg);
+    // javac asks for dotted names: the one of this package is put together when one of its files is listed.
+    String pkgName = null;
     for (int e = first; e < first + n; e++) {
       Kind kind = kindOf(index.kind(e));
-      if (kinds.contains(kind)) result.add(new Entry(index, e, pkgName, index.entryName(e), kind));
+      if (kinds.contains(kind)) {
+        if (pkgName == null) pkgName = index.packageName(pkg);
+        result.add(new Entry(index, e, pkgName, index.fileName(e), kind));
+      }
     }
-    if (recurse) for (int sub : index.subpackages(pkg)) list(index, sub, kinds, true, result);
+    if (recurse) for (int sub = index.firstSubpackage(pkg), end = sub + index.subpackageCount(pkg); sub < end; sub++) list(index, sub, kinds, true, result);
   }
 
   private void list(Path dir, String packageName, Set<Kind> kinds, boolean recurse, List<JavaFileObject> result) throws IOException {

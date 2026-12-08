@@ -40,6 +40,7 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
 
   it should "read class path JARs through their indexes" in readsClasspathThroughIndexes()
   it should "keep class path order when a JAR has no index" in keepsClasspathOrder()
+  it should "follow the Class-Path of a manifest" in followsManifestClasspath()
 
   "Compiling a file with forked javac" should "compile a java file" in works(forked, forked = true)
   it should "issue errors and warnings" in findsErrors(forked)
@@ -87,29 +88,72 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     } finally resources.close()
   }
 
-  def keepsClasspathOrder() = IO.withTemporaryDirectory { dir =>
-    // A JAR with class p.C, which has one method. An entry under META-INF/versions leaves the JAR without an index.
-    def jarOfC(method: String, indexable: Boolean): File = {
-      val source = new File(dir, s"$method/p/C.java")
-      IO.write(source, s"package p; public class C { public int $method() { return 1; } }")
-      val classes = new File(dir, s"$method/classes")
-      val compiled = compile(local, Seq(source.toPath), Nil, classes.toPath)._1
-      assert(compiled)
-      val jar = new File(dir, s"$method.jar")
-      val out = new java.util.jar.JarOutputStream(new java.io.FileOutputStream(jar))
-      try {
-        out.putNextEntry(new java.util.zip.ZipEntry("p/C.class"))
-        out.write(IO.readBytes(new File(classes, "p/C.class")))
+  // A JAR with class p.C, which has one method. An entry under META-INF/versions leaves the JAR without an index.
+  def jarOfC(dir: File, method: String, indexable: Boolean): File = {
+    val source = new File(dir, s"$method/p/C.java")
+    IO.write(source, s"package p; public class C { public int $method() { return 1; } }")
+    val classes = new File(dir, s"$method/classes")
+    val compiled = compile(local, Seq(source.toPath), Nil, classes.toPath)._1
+    assert(compiled)
+    val jar = new File(dir, s"$method.jar")
+    val out = new java.util.jar.JarOutputStream(new java.io.FileOutputStream(jar))
+    try {
+      out.putNextEntry(new java.util.zip.ZipEntry("p/C.class"))
+      out.write(IO.readBytes(new File(classes, "p/C.class")))
+      out.closeEntry()
+      if (!indexable) {
+        out.putNextEntry(new java.util.zip.ZipEntry("META-INF/versions/9/note.txt"))
         out.closeEntry()
-        if (!indexable) {
-          out.putNextEntry(new java.util.zip.ZipEntry("META-INF/versions/9/note.txt"))
-          out.closeEntry()
-        }
-      } finally out.close()
+      }
+    } finally out.close()
+    jar
+  }
+
+  def followsManifestClasspath() = IO.withTemporaryDirectory { dir =>
+    // A JAR with no entries but a manifest that lists others.
+    def pathingJar(name: String, classPath: String): File = {
+      val manifest = new java.util.jar.Manifest()
+      manifest.getMainAttributes.put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0")
+      manifest.getMainAttributes.put(java.util.jar.Attributes.Name.CLASS_PATH, classPath)
+      val jar = new File(dir, name)
+      new java.util.jar.JarOutputStream(new java.io.FileOutputStream(jar), manifest).close()
       jar
     }
-    val unindexed = jarOfC("unindexed", indexable = false)
-    val indexed = jarOfC("indexed", indexable = true)
+    jarOfC(dir, "listed", indexable = true)
+    val nested = jarOfC(dir, "nested", indexable = true)
+    val later = jarOfC(dir, "later", indexable = true)
+    // A relative entry, one that is missing, and a `file:` URL of a JAR that lists another.
+    val inner = pathingJar("inner.jar", s"${nested.toURI} listed.jar")
+    val pathing = pathingJar("pathing.jar", s"listed.jar missing.jar ${inner.toURI}")
+    val resources =
+      new sbt.internal.inc.SharedCompilerResources(-1, Some(new File(dir, "indexes").toPath))
+    val indexed = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
+    var n = 0
+    def compiles(tools: XJavaTools, classpath: Seq[File], method: String): Boolean = {
+      n += 1
+      val source = new File(dir, s"use$n/Use.java")
+      IO.write(source, s"public class Use { int n = new p.C().$method(); }")
+      val args = Seq("-classpath", classpath.map(_.getPath).mkString(File.pathSeparator))
+      compile(tools, Seq(source.toPath), args, new File(dir, s"use$n/out").toPath)._1
+    }
+    try {
+      // With an index as without one: the entries of a manifest come right after its JAR, in order.
+      val results =
+        for (tools <- Seq(local, indexed))
+          yield Seq(
+            compiles(tools, Seq(pathing), "listed"),
+            compiles(tools, Seq(pathing), "nested"),
+            compiles(tools, Seq(inner), "nested"),
+            compiles(tools, Seq(pathing, later), "listed"),
+            compiles(tools, Seq(later, pathing), "later")
+          )
+      assert(results == Seq.fill(2)(Seq(true, false, true, true, true)))
+    } finally resources.close()
+  }
+
+  def keepsClasspathOrder() = IO.withTemporaryDirectory { dir =>
+    val unindexed = jarOfC(dir, "unindexed", indexable = false)
+    val indexed = jarOfC(dir, "indexed", indexable = true)
     val resources =
       new sbt.internal.inc.SharedCompilerResources(-1, Some(new File(dir, "indexes").toPath))
     val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
