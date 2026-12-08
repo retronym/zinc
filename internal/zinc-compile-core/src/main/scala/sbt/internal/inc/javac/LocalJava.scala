@@ -65,7 +65,8 @@ object LocalJava {
   private[sbt] def indexedClasspath(
       standard: StandardJavaFileManager,
       options: Seq[String],
-      jarIndexDirectory: Option[Path]
+      jarIndexDirectory: Option[Path],
+      jarIndexPack: Option[JarIndexPack] = None
   ): (JavaFileManager, Seq[String]) = {
     val at = options.lastIndexWhere(classpathOptions)
     jarIndexDirectory match {
@@ -78,7 +79,7 @@ object LocalJava {
         val rest = options.zipWithIndex.collect {
           case (o, i) if !(classpathOptions(o) || (i > 0 && classpathOptions(options(i - 1)))) => o
         }
-        (new IndexedFileManager(standard, entries.asJava, directory), rest)
+        (new IndexedFileManager(standard, entries.asJava, directory, jarIndexPack.orNull), rest)
       case _ => (standard, options)
     }
   }
@@ -306,9 +307,12 @@ final class LocalJavadoc() extends XJavadoc {
  */
 final class LocalJavaCompiler(
     compiler: javax.tools.JavaCompiler,
-    jarIndexDirectory: Option[Path]
+    jarIndexDirectory: Option[Path],
+    jarIndexPack: Option[JarIndexPack]
 ) extends XJavaCompiler {
-  def this(compiler: javax.tools.JavaCompiler) = this(compiler, None)
+  def this(compiler: javax.tools.JavaCompiler, jarIndexDirectory: Option[Path]) =
+    this(compiler, jarIndexDirectory, None)
+  def this(compiler: javax.tools.JavaCompiler) = this(compiler, None, None)
 
   override def supportsDirectToJar: Boolean = true
 
@@ -338,7 +342,12 @@ final class LocalJavaCompiler(
     val (fileManager, javacOptions) = JarUtils.getOutputJar(output) match {
       case Some(outputJar) =>
         val (fileManager, options) =
-          LocalJava.indexedClasspath(standardFileManager, cleanedOptions.toSeq, jarIndexDirectory)
+          LocalJava.indexedClasspath(
+            standardFileManager,
+            cleanedOptions.toSeq,
+            jarIndexDirectory,
+            jarIndexPack
+          )
         (new DirectToJarFileManager(outputJar, fileManager), options)
       case None =>
         output.getSingleOutputAsPath match {
@@ -354,7 +363,12 @@ final class LocalJavaCompiler(
         }
         val outputOption = CompilerArguments.outputOption(output)
         val (indexed, options) =
-          LocalJava.indexedClasspath(fileManager, cleanedOptions.toSeq, jarIndexDirectory)
+          LocalJava.indexedClasspath(
+            fileManager,
+            cleanedOptions.toSeq,
+            jarIndexDirectory,
+            jarIndexPack
+          )
         (indexed, outputOption ++ options)
     }
 

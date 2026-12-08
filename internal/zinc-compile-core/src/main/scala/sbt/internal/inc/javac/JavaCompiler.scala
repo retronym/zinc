@@ -76,7 +76,7 @@ object JavaCompiler {
   def local(resources: sbt.internal.inc.SharedCompilerResources): Option[XJavacompiler] = {
     Option(javax.tools.ToolProvider.getSystemJavaCompiler).map {
       (compiler: javax.tools.JavaCompiler) =>
-        new LocalJavaCompiler(compiler, resources.jarIndexDirectory)
+        new LocalJavaCompiler(compiler, resources.jarIndexDirectory, resources.javacJarIndexPack)
     }
   }
 

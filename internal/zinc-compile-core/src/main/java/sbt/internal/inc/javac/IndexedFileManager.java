@@ -38,14 +38,21 @@ public final class IndexedFileManager extends ForwardingJavaFileManager<Standard
   private final List<JarIndex> indexes = new ArrayList<>();
   private final List<File> unindexed = new ArrayList<>();
   private final List<Path> entries;
+  private final JarIndexPack pack;
   private ClassLoader loader;
 
   /** @param entries  the class path
    *  @param cacheDir where the indexes are kept
    */
   public IndexedFileManager(StandardJavaFileManager delegate, List<Path> entries, Path cacheDir) throws IOException {
+    this(delegate, entries, cacheDir, null);
+  }
+
+  /** @param pack the one file that holds the indexes of `cacheDir`, or null if each index is a file of its own */
+  public IndexedFileManager(StandardJavaFileManager delegate, List<Path> entries, Path cacheDir, JarIndexPack pack) throws IOException {
     super(delegate);
     this.entries = entries;
+    this.pack = pack;
     Set<Path> seen = new HashSet<>();
     for (Path entry : entries) addClassPathEntry(entry, cacheDir, seen, true);
     delegate.setLocation(StandardLocation.CLASS_PATH, unindexed);
@@ -61,16 +68,19 @@ public final class IndexedFileManager extends ForwardingJavaFileManager<Standard
     if (!seen.add(entry.toAbsolutePath().normalize())) return;
     List<Path> listed = Collections.emptyList();
     JarIndex index = null;
-    if (Files.isRegularFile(entry)) {
-      index = JarIndex.open(entry, cacheDir, false);
+    // One look at the file says what kind of entry it is and whether an index is of it.
+    java.nio.file.attribute.BasicFileAttributes attrs = null;
+    try { attrs = Files.readAttributes(entry, java.nio.file.attribute.BasicFileAttributes.class); } catch (IOException e) { /* no such file */ }
+    if (attrs != null && attrs.isRegularFile()) {
+      index = pack != null ? pack.index(entry, attrs) : JarIndex.open(entry, cacheDir, false, attrs);
       if (index != null) {
         listed = index.classPath();
         if ((index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); index = null; }
       }
     }
     if (index != null) { classPath.add(index); indexes.add(index); }
-    else if (Files.isDirectory(entry)) classPath.add(entry);
-    else if (given || Files.exists(entry)) {
+    else if (attrs != null && attrs.isDirectory()) classPath.add(entry);
+    else if (given || attrs != null) {
       classPath.add(new Forwarded(entry));
       unindexed.add(entry.toFile());
       unindexedByUri.put(entry.toUri().normalize().toString(), entry);

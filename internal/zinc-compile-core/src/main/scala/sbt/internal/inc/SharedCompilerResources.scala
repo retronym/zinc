@@ -37,12 +37,18 @@ import xsbti.compile.CompilerResources.Lease
  *                         `invalidate` or `close` is called.
  * @param jarIndexDirectory Where the indexes of JARs are kept, if scalac and javac are to read JARs
  *                          through them. Give the same resources to `JavaCompiler.local`.
+ * @param jarIndexPack Whether those indexes are kept in one file and not in a file per JAR.
  */
 final class SharedCompilerResources(
     deferCloseMillis: Long,
-    val jarIndexDirectory: Option[Path] = None
+    val jarIndexDirectory: Option[Path] = None,
+    val jarIndexPack: Boolean = false
 ) extends java.io.Closeable {
   import SharedCompilerResources._
+
+  /** The one file of indexes, as javac's file managers read it. scalac maps the same file for itself. */
+  private[inc] lazy val javacJarIndexPack: Option[javac.JarIndexPack] =
+    if (jarIndexPack) jarIndexDirectory.map(javac.JarIndexPack.open(_)) else None
 
   private case class Key(kind: String, key: Object, inputs: List[String])
   private final class Entry(
@@ -98,6 +104,7 @@ final class SharedCompilerResources(
       def resolve(path: String): VirtualFile = byPath.getOrElse(path, null)
 
       override def jarIndexDirectory(): Path = SharedCompilerResources.this.jarIndexDirectory.orNull
+      override def jarIndexPack(): Boolean = SharedCompilerResources.this.jarIndexPack
     }
 
   private def acquire[V <: AutoCloseable](
@@ -211,7 +218,10 @@ object SharedCompilerResources {
   val global: SharedCompilerResources =
     new SharedCompilerResources(
       java.lang.Long.getLong("zinc.compiler.resources.defer.close.ms", 1000L),
-      Option(System.getProperty("zinc.jarindex")).filter(_.nonEmpty).map(java.nio.file.Paths.get(_))
+      Option(System.getProperty("zinc.jarindex")).filter(_.nonEmpty).map(
+        java.nio.file.Paths.get(_)
+      ),
+      java.lang.Boolean.getBoolean("zinc.jarindex.pack")
     )
 
   private case class Attributes(lastModified: Object, size: Long, fileKey: Object)

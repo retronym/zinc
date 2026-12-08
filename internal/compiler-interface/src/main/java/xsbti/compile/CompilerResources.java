@@ -61,6 +61,11 @@ public interface CompilerResources {
    */
   default java.nio.file.Path jarIndexDirectory() { return null; }
 
+  /** Whether the indexes of `jarIndexDirectory` are kept in one file, which a compiler maps once, and not in a
+   *  file per JAR. For a class path of many JARs.
+   */
+  default boolean jarIndexPack() { return false; }
+
   /** One compiler's hold on a value. */
   interface Lease<V> extends AutoCloseable {
     V value();

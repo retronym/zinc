@@ -39,6 +39,7 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
   it should "issue errors and warnings" in findsErrors(local)
 
   it should "read class path JARs through their indexes" in readsClasspathThroughIndexes()
+  it should "read class path JARs through one pack of indexes" in readsClasspathThroughThePack()
   it should "keep class path order when a JAR has no index" in keepsClasspathOrder()
   it should "follow the Class-Path of a manifest" in followsManifestClasspath()
 
@@ -58,7 +59,10 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
   it should "\"safe\" singleton type names " in
     analyzeStaticDifference("float", "0.123456789f", "0.123456789f")
 
-  def readsClasspathThroughIndexes() = IO.withTemporaryDirectory { dir =>
+  def readsClasspathThroughIndexes() = readsClasspathThroughIndexesIn(pack = false)
+  def readsClasspathThroughThePack() = readsClasspathThroughIndexesIn(pack = true)
+
+  def readsClasspathThroughIndexesIn(pack: Boolean) = IO.withTemporaryDirectory { dir =>
     val libraryJar =
       new File(classOf[Option[?]].getProtectionDomain.getCodeSource.getLocation.toURI)
     assert(libraryJar.isFile)
@@ -70,8 +74,9 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     val out = new File(dir, "out")
     val indexes = new File(dir, "indexes")
     // The build tool's resources carry the directory, for javac here and for scalac through the bridge.
-    val resources = new sbt.internal.inc.SharedCompilerResources(-1, Some(indexes.toPath))
+    val resources = new sbt.internal.inc.SharedCompilerResources(-1, Some(indexes.toPath), pack)
     assert(resources.forRun(Nil, _ => null).jarIndexDirectory() == indexes.toPath)
+    assert(resources.forRun(Nil, _ => null).jarIndexPack() == pack)
     val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
     def run(): Boolean =
       compile(tools, Seq(source.toPath), Seq("-classpath", libraryJar.getPath), out.toPath)._1
@@ -81,10 +86,25 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
       assert(new File(out, "UsesLibrary.class").exists)
       // The index was written by the first compilation and is read by the second.
       assert(indexes.list().length == 1)
+      assert(indexes.list().head.endsWith(if (pack) ".sjpk" else ".sjix"))
       val written = indexes.listFiles().head.lastModified
+      val size = indexes.listFiles().head.length
       val second = run()
       assert(second)
       assert(indexes.listFiles().head.lastModified == written)
+      assert(indexes.listFiles().head.length == size)
+      // And by the javac of another build tool process.
+      val others = new sbt.internal.inc.SharedCompilerResources(-1, Some(indexes.toPath), pack)
+      try {
+        val third = compile(
+          JavaTools(JavaCompiler.local(others).get, Javadoc.fork()),
+          Seq(source.toPath),
+          Seq("-classpath", libraryJar.getPath),
+          out.toPath
+        )._1
+        assert(third)
+        assert(indexes.listFiles().head.length == size)
+      } finally others.close()
     } finally resources.close()
   }
 
