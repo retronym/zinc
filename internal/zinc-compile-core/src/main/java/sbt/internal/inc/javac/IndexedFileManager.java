@@ -147,7 +147,7 @@ public final class IndexedFileManager extends ForwardingJavaFileManager<Standard
 
   private static Kind kindOf(byte k) {
     switch (k) {
-      case JarIndex.OTHER: case JarIndex.TASTY_FILE: return Kind.OTHER;
+      case JarIndex.OTHER: case JarIndex.TASTY_FILE: case JarIndex.SIG_FILE: return Kind.OTHER;
       case JarIndex.JAVA_SOURCE: return Kind.SOURCE;
       default: return Kind.CLASS;
     }

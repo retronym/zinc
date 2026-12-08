@@ -101,6 +101,10 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
       out.putNextEntry(new java.util.zip.ZipEntry("p/C.class"))
       out.write(IO.readBytes(new File(classes, "p/C.class")))
       out.closeEntry()
+      // The pickle that a pipelined scalac writes beside a class is not a class to javac.
+      out.putNextEntry(new java.util.zip.ZipEntry("p/C.sig"))
+      out.write(Array[Byte](1, 2, 3))
+      out.closeEntry()
       if (!indexable) {
         out.putNextEntry(new java.util.zip.ZipEntry("META-INF/versions/9/note.txt"))
         out.closeEntry()
