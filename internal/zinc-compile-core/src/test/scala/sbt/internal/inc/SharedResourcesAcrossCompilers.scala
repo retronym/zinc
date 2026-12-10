@@ -151,7 +151,7 @@ object SharedResourcesAcrossCompilers {
       Compiler(name, paths(library), paths(compiler), paths(bridge).head)
     }
     // Kept until this tool says otherwise.
-    val shared = new SharedCompilerResources(-1)
+    val shared = new SharedCompilerResources(-1, javacZipFileSystems = true)
     val scalacs = compilers.map(c => c -> analyzingCompiler(c, shared))
 
     val (first, firstScalac) = scalacs.head
@@ -172,6 +172,26 @@ object SharedResourcesAcrossCompilers {
     for (round <- 1 to 2; (c, scalac) <- scalacs)
       compile(scalac, c, dir.resolve(s"out-${c.name}-$round"), "Use", use, Seq(libraryFile))
     report("after two compiles by each compiler", shared, library)
+
+    // javac reads the JAR through the file system that the compilers above lease, if they lease one.
+    val javaSource =
+      Files.write(
+        dir.resolve("UseJ.java"),
+        "public class UseJ { int x = lib.Lib.answer(); }".getBytes
+      )
+    val javacOk = javac.JavaCompiler.local(shared).get.run(
+      Array[VirtualFile](PlainVirtualFile(javaSource)),
+      Array("-classpath", (first.library :+ library).mkString(File.pathSeparator)),
+      CompileOutput(Files.createDirectories(dir.resolve("out-javac"))),
+      xsbti.compile.IncToolOptionsUtil.defaultIncToolOptions(),
+      new LoggedReporter(10, log),
+      log
+    )
+    report(s"after a javac compile (ok=$javacOk)", shared, library)
+    val fileSystems = shared.contents.count { case (kind, inputs, _) =>
+      kind == "zipfs" && inputs.exists(_.endsWith("lib.jar"))
+    }
+    println(s"   zip file systems of lib.jar: $fileSystems")
 
     val inMemory =
       new InMemory(dir.resolve("not-on-disk.jar").toString, Files.readAllBytes(library))

@@ -76,7 +76,14 @@ object JavaCompiler {
   def local(resources: sbt.internal.inc.SharedCompilerResources): Option[XJavacompiler] = {
     Option(javax.tools.ToolProvider.getSystemJavaCompiler).map {
       (compiler: javax.tools.JavaCompiler) =>
-        new LocalJavaCompiler(compiler, resources.jarIndexDirectory, resources.javacJarIndexPack)
+        new LocalJavaCompiler(
+          compiler,
+          resources.jarIndexDirectory,
+          resources.javacJarIndexPack,
+          if (resources.javacZipFileSystems && SharedZipFsFileManager.isSupported)
+            Some(resources.zipFileSystem(_, _))
+          else None
+        )
     }
   }
 

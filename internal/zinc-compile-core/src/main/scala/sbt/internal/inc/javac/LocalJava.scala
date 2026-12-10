@@ -41,6 +41,7 @@ import sbt.util.{ Level, Logger }
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 import xsbti.{ Reporter, Logger => XLogger, PathBasedFile, VirtualFile, VirtualFileRef }
+import xsbti.compile.CompilerResources.Lease
 import xsbti.compile.{
   ClassFileManager,
   IncToolOptions,
@@ -58,6 +59,9 @@ object LocalJava {
 
   private val classpathOptions = Set("-classpath", "-cp", "--class-path")
 
+  /** Leases the open zip file system of a JAR for a `releaseVersion`. */
+  type ZipFileSystems = (Path, String) => Lease[java.nio.file.FileSystem]
+
   /**
    * With a directory of JAR indexes (the build tool's, from its `SharedCompilerResources`), a file manager that serves the class path from them, and the options
    * without the class path. javac's own file manager reads every class path JAR again for each compilation.
@@ -66,19 +70,30 @@ object LocalJava {
       standard: StandardJavaFileManager,
       options: Seq[String],
       jarIndexDirectory: Option[Path],
-      jarIndexPack: Option[JarIndexPack] = None
+      jarIndexPack: Option[JarIndexPack] = None,
+      zipFileSystems: Option[LocalJava.ZipFileSystems] = None
   ): (JavaFileManager, Seq[String]) = {
     val at = options.lastIndexWhere(classpathOptions)
-    jarIndexDirectory match {
+    def entries =
+      options(at + 1).split(java.io.File.pathSeparator).iterator.filter(_.nonEmpty).map(
+        Paths.get(_)
+      ).toList
+    // An earlier class path option is overridden by the last one, as in javac.
+    def rest = options.zipWithIndex.collect {
+      case (o, i) if !(classpathOptions(o) || (i > 0 && classpathOptions(options(i - 1)))) => o
+    }
+    if (zipFileSystems.isDefined && at >= 0 && at + 1 < options.length) {
+      // The view of a multi-release JAR that javac takes: of `--release`, or else of the running JDK, which the zip
+      // file system calls "runtime". scalac leases under the same names.
+      val release = options.lastIndexOf("--release") match {
+        case i if i >= 0 && i + 1 < options.length => options(i + 1)
+        case _                                     => "runtime"
+      }
+      val lease: java.util.function.Function[Path, Lease[java.nio.file.FileSystem]] =
+        jar => zipFileSystems.get(jar, release)
+      (new SharedZipFsFileManager(standard, entries.asJava, lease), rest)
+    } else jarIndexDirectory match {
       case Some(directory) if at >= 0 && at + 1 < options.length =>
-        val entries =
-          options(at + 1).split(java.io.File.pathSeparator).iterator.filter(_.nonEmpty).map(
-            Paths.get(_)
-          ).toList
-        // An earlier class path option is overridden by the last one, as in javac.
-        val rest = options.zipWithIndex.collect {
-          case (o, i) if !(classpathOptions(o) || (i > 0 && classpathOptions(options(i - 1)))) => o
-        }
         (new IndexedFileManager(standard, entries.asJava, directory, jarIndexPack.orNull), rest)
       case _ => (standard, options)
     }
@@ -308,11 +323,17 @@ final class LocalJavadoc() extends XJavadoc {
 final class LocalJavaCompiler(
     compiler: javax.tools.JavaCompiler,
     jarIndexDirectory: Option[Path],
-    jarIndexPack: Option[JarIndexPack]
+    jarIndexPack: Option[JarIndexPack],
+    zipFileSystems: Option[LocalJava.ZipFileSystems]
 ) extends XJavaCompiler {
+  def this(
+      compiler: javax.tools.JavaCompiler,
+      jarIndexDirectory: Option[Path],
+      jarIndexPack: Option[JarIndexPack]
+  ) = this(compiler, jarIndexDirectory, jarIndexPack, None)
   def this(compiler: javax.tools.JavaCompiler, jarIndexDirectory: Option[Path]) =
-    this(compiler, jarIndexDirectory, None)
-  def this(compiler: javax.tools.JavaCompiler) = this(compiler, None, None)
+    this(compiler, jarIndexDirectory, None, None)
+  def this(compiler: javax.tools.JavaCompiler) = this(compiler, None, None, None)
 
   override def supportsDirectToJar: Boolean = true
 
@@ -346,7 +367,8 @@ final class LocalJavaCompiler(
             standardFileManager,
             cleanedOptions.toSeq,
             jarIndexDirectory,
-            jarIndexPack
+            jarIndexPack,
+            zipFileSystems
           )
         (new DirectToJarFileManager(outputJar, fileManager), options)
       case None =>
@@ -367,7 +389,8 @@ final class LocalJavaCompiler(
             fileManager,
             cleanedOptions.toSeq,
             jarIndexDirectory,
-            jarIndexPack
+            jarIndexPack,
+            zipFileSystems
           )
         (indexed, outputOption ++ options)
     }
