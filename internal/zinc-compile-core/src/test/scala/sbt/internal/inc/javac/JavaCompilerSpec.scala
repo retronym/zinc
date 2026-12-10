@@ -48,6 +48,7 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     indexable = false
   )
   it should "follow the Class-Path of a manifest" in followsManifestClasspath()
+  it should "read class path JARs through shared zip file systems" in readsClasspathThroughSharedZipFs()
 
   "Compiling a file with forked javac" should "compile a java file" in works(forked, forked = true)
   it should "issue errors and warnings" in findsErrors(forked)
@@ -114,6 +115,44 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     } finally resources.close()
   }
 
+  def readsClasspathThroughSharedZipFs() = IO.withTemporaryDirectory { dir =>
+    val libraryJar =
+      new File(classOf[Option[?]].getProtectionDomain.getCodeSource.getLocation.toURI)
+    val source = new File(dir, "UsesLibrary.java")
+    IO.write(
+      source,
+      "public class UsesLibrary { int n = scala.Option.apply(\"x\").toList().size(); }"
+    )
+    val resources = new sbt.internal.inc.SharedCompilerResources(-1, javacZipFileSystems = true)
+    val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
+    try {
+      val release = sys.props("java.specification.version")
+      for (i <- 1 to 2) {
+        val out = new File(dir, s"out$i")
+        assert(
+          compile(tools, Seq(source.toPath), Seq("-classpath", libraryJar.getPath), out.toPath)._1
+        )
+        assert(new File(out, "UsesLibrary.class").exists)
+        // One file system for the JAR, which no compilation holds once it is done.
+        assert(resources.contents == Seq(("zipfs", List(libraryJar.getPath), 0)))
+      }
+      // The compilations read the file system that any other compiler of the JVM is given, still open.
+      val lease = resources.zipFileSystem(libraryJar.toPath, release)
+      try assert(lease.value().isOpen)
+      finally lease.close()
+      assert(resources.size == 1)
+      // It is replaced when the JAR changes.
+      val copy = new File(dir, "lib.jar")
+      IO.copyFile(libraryJar, copy)
+      val first = resources.zipFileSystem(copy.toPath, release)
+      first.close()
+      copy.setLastModified(copy.lastModified + 5000)
+      val second = resources.zipFileSystem(copy.toPath, release)
+      try assert(!first.value().isOpen)
+      finally second.close()
+    } finally resources.close()
+  }
+
   // javac finds processors as services on the class path, and loads them and what they use from it.
   def runsAProcessorOfTheClasspath(indexable: Boolean) = IO.withTemporaryDirectory { dir =>
     val processor = new File(dir, "proc/proc/P.java")
@@ -165,13 +204,17 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
 
     val source = new File(dir, "Subject.java")
     IO.write(source, "public class Subject { }")
-    for (pack <- List(false, true)) {
-      val resources = new sbt.internal.inc.SharedCompilerResources(
-        -1,
-        Some(new File(dir, s"indexes-$pack").toPath),
-        pack
-      )
-      val target = new File(dir, s"out-$pack")
+    for (mode <- List("index", "pack", "zipfs")) {
+      val resources =
+        if (mode == "zipfs")
+          new sbt.internal.inc.SharedCompilerResources(-1, javacZipFileSystems = true)
+        else
+          new sbt.internal.inc.SharedCompilerResources(
+            -1,
+            Some(new File(dir, s"indexes-$mode").toPath),
+            mode == "pack"
+          )
+      val target = new File(dir, s"out-$mode")
       try {
         val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
         val (ok, problems) = compile(
@@ -230,6 +273,9 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     val resources =
       new sbt.internal.inc.SharedCompilerResources(-1, Some(new File(dir, "indexes").toPath))
     val indexed = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
+    val zipfsResources =
+      new sbt.internal.inc.SharedCompilerResources(-1, javacZipFileSystems = true)
+    val zipfs = JavaTools(JavaCompiler.local(zipfsResources).get, Javadoc.fork())
     var n = 0
     def compiles(tools: XJavaTools, classpath: Seq[File], method: String): Boolean = {
       n += 1
@@ -241,7 +287,7 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     try {
       // With an index as without one: the entries of a manifest come right after its JAR, in order.
       val results =
-        for (tools <- Seq(local, indexed))
+        for (tools <- Seq(local, indexed, zipfs))
           yield Seq(
             compiles(tools, Seq(pathing), "listed"),
             compiles(tools, Seq(pathing), "nested"),
@@ -249,8 +295,11 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
             compiles(tools, Seq(pathing, later), "listed"),
             compiles(tools, Seq(later, pathing), "later")
           )
-      assert(results == Seq.fill(2)(Seq(true, false, true, true, true)))
-    } finally resources.close()
+      assert(results == Seq.fill(3)(Seq(true, false, true, true, true)))
+    } finally {
+      resources.close()
+      zipfsResources.close()
+    }
   }
 
   def keepsClasspathOrder() = IO.withTemporaryDirectory { dir =>

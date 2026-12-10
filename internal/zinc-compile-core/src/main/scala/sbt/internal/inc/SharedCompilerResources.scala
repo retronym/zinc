@@ -13,7 +13,7 @@ package sbt
 package internal
 package inc
 
-import java.nio.file.{ Files, NoSuchFileException, Path }
+import java.nio.file.{ FileSystem, Files, NoSuchFileException, Path }
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.{ Timer, TimerTask }
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,17 +38,29 @@ import xsbti.compile.CompilerResources.Lease
  * @param jarIndexDirectory Where the indexes of JARs are kept, if scalac and javac are to read JARs
  *                          through them. Give the same resources to `JavaCompiler.local`.
  * @param jarIndexPack Whether those indexes are kept in one file and not in a file per JAR.
+ * @param javacZipFileSystems Whether javac reads class path JARs through zip file systems leased here,
+ *                            and not through ones it opens for each compilation.
  */
 final class SharedCompilerResources(
     deferCloseMillis: Long,
     val jarIndexDirectory: Option[Path] = None,
-    val jarIndexPack: Boolean = false
+    val jarIndexPack: Boolean = false,
+    val javacZipFileSystems: Boolean = false
 ) extends java.io.Closeable {
   import SharedCompilerResources._
 
   /** The one file of indexes, as javac's file managers read it. scalac maps the same file for itself. */
   private[inc] lazy val javacJarIndexPack: Option[javac.JarIndexPack] =
     if (jarIndexPack) jarIndexDirectory.map(javac.JarIndexPack.open(_)) else None
+
+  /** The open zip file system of a JAR, shared by every compiler that leases it for this `releaseVersion`. */
+  private[inc] def zipFileSystem(jar: Path, release: String): Lease[FileSystem] =
+    acquire[FileSystem](
+      "zipfs",
+      release,
+      List(new PlainVirtualFile(jar)),
+      () => openZipFileSystem(jar, release)
+    )
 
   private case class Key(kind: String, key: Object, inputs: List[String])
   private final class Entry(
@@ -221,8 +233,15 @@ object SharedCompilerResources {
       Option(System.getProperty("zinc.jarindex")).filter(_.nonEmpty).map(
         java.nio.file.Paths.get(_)
       ),
-      java.lang.Boolean.getBoolean("zinc.jarindex.pack")
+      java.lang.Boolean.getBoolean("zinc.jarindex.pack"),
+      java.lang.Boolean.getBoolean("zinc.javac.zipfs")
     )
+
+  private lazy val zipProvider = java.nio.file.spi.FileSystemProvider.installedProviders().asScala
+    .find(_.getScheme == "jar").get
+
+  private def openZipFileSystem(jar: Path, release: String): FileSystem =
+    zipProvider.newFileSystem(jar, java.util.Collections.singletonMap("releaseVersion", release))
 
   private case class Attributes(lastModified: Object, size: Long, fileKey: Object)
 
