@@ -126,7 +126,7 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
     val resources = new sbt.internal.inc.SharedCompilerResources(-1, javacZipFileSystems = true)
     val tools = JavaTools(JavaCompiler.local(resources).get, Javadoc.fork())
     try {
-      val release = sys.props("java.specification.version")
+      val release = "runtime"
       for (i <- 1 to 2) {
         val out = new File(dir, s"out$i")
         assert(
@@ -138,8 +138,24 @@ class JavaCompilerSpec extends UnitSpec with Diagrams {
       }
       // The compilations read the file system that any other compiler of the JVM is given, still open.
       val lease = resources.zipFileSystem(libraryJar.toPath, release)
-      try assert(lease.value().isOpen)
-      finally lease.close()
+      try {
+        assert(lease.value().isOpen)
+        // scalac's bridge asks as scalac does: by the id that the build tool gave the JAR, with a supplier of its own.
+        val asTheBuildToolNamesIt =
+          new xsbti.BasicVirtualFileRef("${LIB}/scala-library.jar") with xsbti.PathBasedFile {
+            def toPath = libraryJar.toPath
+            def contentHash = 0L
+            def input = java.nio.file.Files.newInputStream(toPath)
+          }
+        val forScalac = resources.forRun(Nil, _ => null).acquire[java.nio.file.FileSystem](
+          "zipfs",
+          release,
+          java.util.Collections.singletonList[xsbti.VirtualFile](asTheBuildToolNamesIt),
+          () => throw new AssertionError("scalac opens a file system of its own")
+        )
+        try assert(forScalac.value() eq lease.value())
+        finally forScalac.close()
+      } finally lease.close()
       assert(resources.size == 1)
       // It is replaced when the JAR changes.
       val copy = new File(dir, "lib.jar")

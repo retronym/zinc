@@ -83,10 +83,11 @@ object LocalJava {
       case (o, i) if !(classpathOptions(o) || (i > 0 && classpathOptions(options(i - 1)))) => o
     }
     if (zipFileSystems.isDefined && at >= 0 && at + 1 < options.length) {
-      // The view of a multi-release JAR that javac takes: of `--release`, or else of the running JDK.
+      // The view of a multi-release JAR that javac takes: of `--release`, or else of the running JDK, which the zip
+      // file system calls "runtime". scalac leases under the same names.
       val release = options.lastIndexOf("--release") match {
         case i if i >= 0 && i + 1 < options.length => options(i + 1)
-        case _                                     => sys.props("java.specification.version")
+        case _                                     => "runtime"
       }
       val lease: java.util.function.Function[Path, Lease[java.nio.file.FileSystem]] =
         jar => zipFileSystems.get(jar, release)
