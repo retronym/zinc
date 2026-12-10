@@ -15,12 +15,13 @@ package inc
 package javac
 
 import java.nio.file.FileSystem
-import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.spi.FileSystemProvider
 
 import sbt.io.PathFinder
 
+import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
 trait Classes {
@@ -59,7 +60,7 @@ class JarClassFinder(jar: Path) extends ClassFinder {
 
   override def classes: Classes =
     if (Files.exists(jar)) {
-      val jarFs = FileSystems.newFileSystem(jar, null.asInstanceOf[ClassLoader])
+      val jarFs = JarClassFinder.open(jar)
       try {
         val stream = Files.find(
           jarFs.getRootDirectories.iterator().next(),
@@ -77,4 +78,14 @@ class JarClassFinder(jar: Path) extends ClassFinder {
           throw t
       }
     } else Classes.empty
+}
+
+object JarClassFinder {
+  private lazy val zipProvider =
+    FileSystemProvider.installedProviders().asScala.find(_.getScheme == "jar").get
+
+  // Only names are wanted, and the search reads the attributes of every entry: without the option, each entry
+  // that has an extended timestamp costs a read of its local header (JDK-8352642 did the same for javac).
+  private def open(jar: Path): FileSystem =
+    zipProvider.newFileSystem(jar, java.util.Collections.singletonMap("zipinfo-time", "false"))
 }
